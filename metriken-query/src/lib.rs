@@ -65,8 +65,11 @@
 //!   from the multiple of `s` at or before the first window's start to the
 //!   one at or after the query's end (a value does not depend on where the
 //!   query ends), and a window starts at its first point when none is
-//!   within `s` before `t − r`. There is no value past the last inner
-//!   point. At the multiples of `s`, over a counter with a sample at each,
+//!   within `s` before `t − r`. For less than `s` past the last inner
+//!   point a point holds the value at it, so an instant query at a
+//!   counter's newest sample has one, and up to `s` past the end of the
+//!   data there can be a value where `rate(c[r])` has none; from `s` past
+//!   it there is none. At the multiples of `s`, over a counter with a sample at each,
 //!   `rate(c[r:s])` is `rate(c[r])`. A reset between two inner points loses the increase
 //!   before it, and one series' reset in `sum(c)` reads as a reset of the
 //!   sum. `irate` is the rate between the last two inner points in

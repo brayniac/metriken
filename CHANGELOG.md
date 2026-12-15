@@ -23,10 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   last two points in `(t − range, t]`. `deriv` is their least-squares slope,
   with no reset handling. The points carry no band and no metric name.
   Inside a subquery a bare counter selector now reads the counter's values
-  where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too;
-  under these four functions it gives no value past the counter's last
-  sample or inside a gap in its samples, and with `offset` or `@` it is
-  refused.
+  where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
+  Under these four functions its inner points stop at the counter's last
+  sample and skip gaps in its samples (a `*_over_time` still holds the
+  value), and with `offset` or `@` it is refused. `rate` and `increase` of
+  a subquery hold the value at the last inner point for less than a step
+  past it, so an instant query at the newest sample has a value; up to a
+  step past the end of the data they can therefore give a value where
+  `rate(c[1m])` gives none.
 
 ### metriken-query 0.53.2
 
