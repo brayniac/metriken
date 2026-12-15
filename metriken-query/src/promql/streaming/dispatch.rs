@@ -2125,7 +2125,8 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 
 /// A function of a subquery `expr[range:step]`: `expr` evaluated on the
 /// grid at the multiples of `step` from the first after the range's start
-/// less `range` to its end, then the function applied at each of the
+/// less `range` (for `rate` and `increase`, the last at or before it) to its
+/// end, then the function applied at each of the
 /// query's points to the inner points as its samples, as Prometheus
 /// evaluates one. Without `step` it is the query's step (for an instant,
 /// the source's interval, at least a second; Prometheus uses its
@@ -2354,8 +2355,8 @@ fn subquery_rate<'a>(
     step_ns: u64,
     increase: bool,
 ) -> impl Iterator<Item = Point> + 'a {
-    // Where the inner points are interpolated, as `(time, flag)`, for the
-    // windows of the points computed from them.
+    // The times of the interpolated inner points, to mark the points whose
+    // windows hold one.
     let flagged: Vec<u64> = timestamps
         .iter()
         .zip(&interpolated)
