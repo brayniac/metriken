@@ -6383,7 +6383,9 @@ fn an_over_time_of_a_subquery_aggregates_the_inner_points() {
     assert_eq!(result[0].value.1, 30.0);
     for (q, want) in [
         ("rate(c[5s])[1m:10s]", ""),
-        ("rate(rate(c[5s])[1m:10s])", "does not take a subquery"),
+        ("idelta(rate(c[5s])[1m:10s])", "does not take a subquery"),
+        ("rate(c[1m:10s] offset 1m)", "offset"),
+        ("rate(c[1m:10s] @ 1100)", "@"),
         ("max_over_time(rate(c[5s])[1m:10s] offset 1m)", "offset"),
     ] {
         let err = engine.query_range(q, 1100.0, 1100.0, 1.0);
@@ -6391,6 +6393,203 @@ fn an_over_time_of_a_subquery_aggregates_the_inner_points() {
         let msg = err.unwrap_err().to_string();
         assert!(msg.contains(want), "{q}: {msg}");
     }
+}
+
+/// Counters `c{i="a"}` at 10/s and `c{i="b"}` at 20/s until 1100 s and
+/// 40/s after, gauges `g{i="a"}` reading its second since 1000 s and
+/// `g{i="b"}` that second squared, and a counter `r` at 10/s that resets to
+/// 0 at 1152 s, rows each second from 1000 s to 1200 s.
+fn subquery_rate_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (0u64..=200).collect();
+    let ts: Vec<u64> = secs.iter().map(|s| (1000 + s) * 1_000_000_000).collect();
+    let counter = |labels: Labels, f: &dyn Fn(u64) -> u64| Counter {
+        labels,
+        timestamps: ts.clone(),
+        values: secs.iter().map(|&s| f(s)).collect(),
+        windows: None,
+    };
+    source.add_counter("c", counter(make_labels(&[("i", "a")]), &|s| s * 10));
+    source.add_counter(
+        "c",
+        counter(make_labels(&[("i", "b")]), &|s| {
+            if s <= 100 {
+                s * 20
+            } else {
+                2000 + (s - 100) * 40
+            }
+        }),
+    );
+    source.add_counter(
+        "r",
+        counter(Labels::default(), &|s| {
+            if s < 152 {
+                s * 10
+            } else {
+                (s - 152) * 10
+            }
+        }),
+    );
+    for (i, f) in [("a", 1u32), ("b", 2)] {
+        source.add_gauge(
+            "g",
+            Gauge {
+                labels: make_labels(&[("i", i)]),
+                timestamps: ts.clone(),
+                values: secs
+                    .iter()
+                    .map(|&s| (s as i64).pow(f))
+                    .collect::<Vec<_>>()
+                    .into(),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// The values of every series of `q`'s result over `[start, end]` at
+/// `step`, in series order.
+fn range_values(
+    engine: &QueryEngine,
+    q: &str,
+    start: f64,
+    end: f64,
+    step: f64,
+) -> Vec<Vec<(f64, f64)>> {
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range(q, start, end, step)
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+    else {
+        panic!("{q}: not a matrix");
+    };
+    result.into_iter().map(|s| s.values).collect()
+}
+
+/// `rate(c[1m:5s])` of a counter read each second is `rate(c[1m])`: the
+/// inner points are the counter's values at the multiples of 5 s, and the
+/// rate interpolates them to the window's edges as the selector's does its
+/// samples. On the 5 s grid both edges are inner points and the two agree
+/// exactly; between them the subquery interpolates linearly between inner
+/// points, which `c` (linear between multiples of 5 s) matches to rounding.
+/// `increase` likewise.
+#[test]
+fn a_rate_of_a_subquery_of_a_counter_is_the_selectors_rate() {
+    let engine = QueryEngine::new(Arc::new(subquery_source()));
+    for (sub, sel) in [
+        ("rate(c[1m:5s])", "rate(c[1m])"),
+        ("increase(c[1m:5s])", "increase(c[1m])"),
+        ("rate(c[30s:5s])", "rate(c[30s])"),
+    ] {
+        let got = range_values(&engine, sub, 1060.0, 1200.0, 5.0);
+        let want = range_values(&engine, sel, 1060.0, 1200.0, 5.0);
+        assert_eq!(got.len(), 1, "{sub}");
+        assert_eq!(got[0].len(), 29, "{sub}");
+        assert_eq!(got, want, "{sub}");
+        let got = range_values(&engine, sub, 1060.0, 1200.0, 1.0);
+        let want = range_values(&engine, sel, 1060.0, 1200.0, 1.0);
+        assert_eq!(got[0].len(), want[0].len(), "{sub}");
+        for (g, w) in got[0].iter().zip(&want[0]) {
+            assert_eq!(g.0, w.0, "{sub}");
+            assert!((g.1 - w.1).abs() <= 1e-9 * w.1.abs(), "{sub}: {g:?} != {w:?}");
+        }
+    }
+    // At 1100 s, from c's values at 1040 s (400) and 1100 s (2000).
+    assert_eq!(
+        range_values(&engine, "rate(c[1m:5s])", 1100.0, 1100.0, 1.0),
+        vec![vec![(1100.0, 1600.0 / 60.0)]]
+    );
+}
+
+/// `rate`, `increase`, `irate` and `deriv` of a subquery of an aggregation,
+/// computed by hand. `sum(c)` is 10/s + 20/s until 1100 s and 10/s + 40/s
+/// after: at 1130 s it is 4500 and at 1070 s 2100, so the rate over a minute
+/// is 40 and the increase 2400; its last two inner points, 1125 s and
+/// 1130 s, are 250 apart, an irate of 50. `avg(g)` is (s + s²)/2 at second
+/// s since 1000 s; over `(t − 2m, t]` at 10 s steps (s = 90, 100, …, 200 at
+/// 1200 s) the least-squares slope of a quadratic over evenly spaced points
+/// is its derivative at their mean, s = 145: (1 + 2·145)/2 = 145.5.
+#[test]
+fn rate_increase_irate_and_deriv_of_a_subquery() {
+    let engine = QueryEngine::new(Arc::new(subquery_rate_source()));
+    let at = |q: &str, t: f64| -> f64 {
+        let got = range_values(&engine, q, t, t, 1.0);
+        assert_eq!(got.len(), 1, "{q}: {got:?}");
+        assert_eq!(got[0].len(), 1, "{q}: {got:?}");
+        assert_eq!(got[0][0].0, t, "{q}");
+        got[0][0].1
+    };
+    assert_eq!(at("rate(sum(c)[1m:5s])", 1130.0), 40.0);
+    assert_eq!(at("increase(sum(c)[1m:5s])", 1130.0), 2400.0);
+    assert_eq!(at("irate(sum(c)[1m:5s])", 1130.0), 50.0);
+    // Before the change of rate: 30/s.
+    assert_eq!(at("irate(sum(c)[1m:5s])", 1100.0), 30.0);
+    let d = at("deriv(avg(g)[2m:10s])", 1200.0);
+    assert!((d - 145.5).abs() < 1e-9, "{d}");
+    // Per series, without the aggregation: g{i="a"} rises by 1/s.
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range("deriv(g[2m:10s])", 1200.0, 1200.0, 1.0)
+        .unwrap()
+    else {
+        panic!("not a matrix");
+    };
+    let a = result
+        .iter()
+        .find(|s| s.metric.get("i").map(String::as_str) == Some("a"))
+        .unwrap();
+    assert!((a.values[0].1 - 1.0).abs() < 1e-9, "{:?}", a.values);
+    // A function of a subquery has no metric name.
+    assert!(result.iter().all(|s| !s.metric.contains_key("__name__")));
+}
+
+/// A counter reset inside a subquery's window: `r` reads 1510 at 1151 s
+/// and 0 at 1152 s. The inner points at 1150 s and 1155 s read 1500 and 30;
+/// the decrease is a reset, and 30 the increase across it. Over
+/// `[1120 s, 1180 s]` the increase is 300 to 1150 s, 30 across the reset
+/// and 250 after: 580, a rate of 580/60. The selector, from every second's
+/// sample, loses only the second of the reset: 590. An `irate` across the
+/// reset is 30 over 5 s.
+#[test]
+fn a_counter_reset_inside_a_subquery() {
+    let engine = QueryEngine::new(Arc::new(subquery_rate_source()));
+    let at = |q: &str, t: f64| -> f64 { range_values(&engine, q, t, t, 1.0)[0][0].1 };
+    assert_eq!(at("increase(r[1m:5s])", 1180.0), 580.0);
+    assert_eq!(at("rate(r[1m:5s])", 1180.0), 580.0 / 60.0);
+    assert_eq!(at("increase(r[1m])", 1180.0), 590.0);
+    assert_eq!(at("irate(r[1m:5s])", 1155.0), 6.0);
+    // `deriv` takes the values as they are: across the reset it falls.
+    assert!(at("deriv(r[20s:5s])", 1155.0) < 0.0);
+}
+
+/// The inner points of a subquery are at the multiples of its step, not
+/// offset from the query's time. At 1062 s, `rate(c[20s:5s])` is over the
+/// points at 1040 s, …, 1060 s, held from the last at 1060 s (the selector
+/// holds a rate past a series' last sample the same way): c is 400 at 1040 s
+/// and 800 at 1060 s, a rate of 20. Points at 1042 s, …, 1062 s would give
+/// (860 − 420)/20 = 22. At 1052 s the last two points of `irate(c[20s:5s])`
+/// are 1045 s and 1050 s (450 and 500, a rate of 10), not 1047 s and 1052 s
+/// (18).
+#[test]
+fn a_rate_of_a_subquery_is_on_the_multiples_of_its_step() {
+    let engine = QueryEngine::new(Arc::new(subquery_source()));
+    let instant = |q: &str, t: f64| -> f64 {
+        let QueryResult::Vector { result, .. } = engine
+            .query(q, Some(t))
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a vector");
+        };
+        assert_eq!(result.len(), 1, "{q}");
+        result[0].value.1
+    };
+    assert_eq!(instant("rate(c[20s:5s])", 1062.0), 20.0);
+    assert_eq!(instant("increase(c[20s:5s])", 1062.0), 400.0);
+    assert_eq!(instant("irate(c[20s:5s])", 1052.0), 10.0);
+    // A range whose start is not a multiple of the subquery's step.
+    assert_eq!(
+        range_values(&engine, "irate(c[20s:5s])", 1052.0, 1052.0, 1.0),
+        vec![vec![(1052.0, 10.0)]]
+    );
 }
 
 /// The `*_over_time` aggregations at their edges, as Prometheus computes

@@ -52,7 +52,7 @@ use crate::promql::streaming::{
     matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, matrix_set_op, select_k, AggOp,
     AtPoints, BinOp, CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime,
     GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Point,
-    Reducer, SeriesSet, SetOp,
+    Reducer, SeriesSet, SetOp, ValuesIrate,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -165,6 +165,7 @@ fn make_ctx<'a>(
         },
         raw_depth: join_depth(expr),
         instant: opts.instant,
+        counter_values: false,
     }
 }
 
@@ -539,6 +540,10 @@ struct Ctx<'a> {
     /// An instant query ([`QueryOptions::instant`]): one result per series,
     /// which `sort` and `sort_desc` order.
     instant: bool,
+    /// Inside a subquery: a bare selector of a counter reads its values, as
+    /// a gauge's are read ([`build_counter_values`]), for a function of the
+    /// subquery to take as samples. Elsewhere it is refused.
+    counter_values: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -558,6 +563,7 @@ impl<'a> Ctx<'a> {
             raw_hold_ns: self.raw_hold_ns,
             raw_depth: self.raw_depth,
             instant: self.instant,
+            counter_values: self.counter_values,
         }
     }
 
@@ -2117,22 +2123,38 @@ where
 /// The most inner points one series of a subquery may have.
 const MAX_SUBQUERY_POINTS: u64 = 100_000;
 
-/// A `*_over_time` function of a subquery `expr[range:step]`: `expr`
-/// evaluated on the grid at the multiples of `step` from the first after
-/// the range's start less `range` to its end, then aggregated at each of the
-/// query's points over the inner points in `(t − range, t]`, as Prometheus
+/// A function of a subquery `expr[range:step]`: `expr` evaluated on the
+/// grid at the multiples of `step` from the first after the range's start
+/// less `range` to its end, then the function applied at each of the
+/// query's points to the inner points as its samples, as Prometheus
 /// evaluates one. Without `step` it is the query's step (for an instant,
 /// the source's interval, at least a second; Prometheus uses its
-/// evaluation interval). A `histogram_quantile`'s points, one per row, are
-/// taken onto the inner grid ([`on_grid`]), read from a lookback before it;
-/// the other histogram functions are refused inside a subquery.
+/// evaluation interval). Inside the subquery a bare selector of a counter
+/// reads its values ([`build_counter_values`]). A `histogram_quantile`'s
+/// points, one per row, are taken onto the inner grid ([`on_grid`]), read
+/// from a lookback before it; the other histogram functions are refused
+/// inside a subquery.
+///
+/// - A `*_over_time` aggregates the inner points in `(t − range, t]`.
+/// - `rate` and `increase` take the inner points as a counter's samples and
+///   are what they are over a selector ([`CounterGridRate`]): a decrease
+///   between two points is a reset, the later point the increase, and the
+///   reset-adjusted values are interpolated to `t − range` and `t`, with no
+///   extrapolation; a window starts at the first point after `t − range`
+///   where there is none a step before it. Over a counter sampled on the
+///   subquery's grid they equal the selector's `rate(c[range])`.
+/// - `irate` is the rate between the last two inner points in
+///   `(t − range, t]`, a decrease a reset ([`ValuesIrate`]).
+/// - `deriv` is the least-squares slope of the inner points in
+///   `(t − range, t]` ([`GaugeDeriv`]), with no reset handling.
+///
 /// The points carry no band and no metric name (Prometheus keeps the name
 /// for `last_over_time` of a subquery whose points carry one); one
-/// aggregating an
-/// interpolated inner point is interpolated. In raw mode the points are on
-/// the grid too. A subquery with `offset` or `@`, of a scalar, or of more
-/// than [`MAX_SUBQUERY_POINTS`] inner points per series is refused.
-fn build_subquery_over_time<'a, 'expr>(
+/// computed from an interpolated inner point is interpolated. In raw mode
+/// the points are on the grid too. A subquery with `offset` or `@`, of a
+/// scalar, or of more than [`MAX_SUBQUERY_POINTS`] inner points per series
+/// is refused.
+fn build_subquery<'a, 'expr>(
     ctx: &'a Ctx<'a>,
     call: &'expr parser::Call,
     sq: &'expr parser::SubqueryExpr,
@@ -2145,7 +2167,11 @@ where
             "a subquery with offset or @ is not supported".to_string(),
         ));
     }
-    let agg = over_time_agg(call)?;
+    let agg = if is_over_time(call.func.name) {
+        Some(over_time_agg(call)?)
+    } else {
+        None
+    };
     let range_ns = sq.range.as_nanos() as u64;
     let step_ns = sq
         .step
@@ -2156,8 +2182,16 @@ where
         } else {
             1_000_000_000
         });
-    // The first multiple of the step after the first window's start.
-    let inner_start = (ctx.start_ns.saturating_sub(range_ns) / step_ns + 1).saturating_mul(step_ns);
+    // The first multiple of the step after the first window's start; for
+    // `rate` and `increase`, the last at or before it, which the window's
+    // left edge interpolates from.
+    let first_window = ctx.start_ns.saturating_sub(range_ns);
+    let inner_start = if matches!(call.func.name, "rate" | "increase") {
+        first_window / step_ns
+    } else {
+        first_window / step_ns + 1
+    }
+    .saturating_mul(step_ns);
     let per_series = ctx.end_ns.saturating_sub(inner_start) / step_ns + 1;
     if per_series > MAX_SUBQUERY_POINTS {
         return Err(QueryError::Unsupported(format!(
@@ -2198,6 +2232,7 @@ where
         raw_hold_ns: 0,
         raw_depth: ctx.raw_depth,
         instant: false,
+        counter_values: true,
     };
     /// One inner series: its labels, and its points' times, values and
     /// interpolated flags.
@@ -2241,22 +2276,54 @@ where
             }
         }
     };
+    // `(t − range, t]`: a window of `range` less a nanosecond, both ends
+    // included.
+    let open_range = range_ns.saturating_sub(1);
     let out: SeriesSet<'a> = series
         .into_iter()
         .map(|(labels, timestamps, values, interpolated)| {
-            // `(t − range, t]`: a window of `range` less a nanosecond, both
-            // ends included.
-            let producer = ctx.place(GaugeOverTime::new(
-                timestamps,
-                values,
-                interpolated,
-                ctx.start_ns,
-                ctx.end_ns,
-                ctx.step_ns,
-                range_ns.saturating_sub(1),
-                false,
-                agg,
-            ));
+            let producer: Box<dyn Iterator<Item = Point> + 'a> = match (agg, call.func.name) {
+                (Some(agg), _) => Box::new(ctx.place(GaugeOverTime::new(
+                    timestamps,
+                    values,
+                    interpolated,
+                    ctx.start_ns,
+                    ctx.end_ns,
+                    ctx.step_ns,
+                    open_range,
+                    false,
+                    agg,
+                ))),
+                (None, "irate") => Box::new(ctx.place(ValuesIrate::new(
+                    timestamps,
+                    values,
+                    interpolated,
+                    ctx.start_ns,
+                    ctx.end_ns,
+                    ctx.step_ns,
+                    open_range,
+                ))),
+                (None, "deriv") => Box::new(ctx.place(
+                    GaugeDeriv::new(
+                        timestamps,
+                        values,
+                        ctx.start_ns,
+                        ctx.end_ns,
+                        ctx.step_ns,
+                        open_range,
+                        false,
+                    )
+                    .with_interpolated(interpolated),
+                )),
+                // `rate` and `increase`.
+                (None, name) => Box::new(subquery_rate(
+                    ctx,
+                    (timestamps, values, interpolated),
+                    range_ns,
+                    step_ns,
+                    name == "increase",
+                )),
+            };
             LabeledSeries::new(labels, producer)
         })
         .collect();
@@ -2266,6 +2333,59 @@ where
         series: out,
         metric_name: None,
         metric_name_for_error: None,
+    })
+}
+
+/// `rate` (or `increase`) of a subquery's inner points of one series
+/// (times, values, interpolated flags) over `range_ns`, the points
+/// `step_ns` apart: the selector's producer ([`CounterGridRate`]) over the
+/// points as a float counter's samples with no acquisition windows, so no
+/// band, each window starting where [`range_start`] says with a reach of
+/// one step. A point is interpolated where an inner point in `[t − range,
+/// t]` is.
+///
+/// [`range_start`]: super::range_start
+fn subquery_rate<'a>(
+    ctx: &Ctx<'a>,
+    (timestamps, values, interpolated): (Vec<u64>, Vec<f64>, Vec<bool>),
+    range_ns: u64,
+    step_ns: u64,
+    increase: bool,
+) -> impl Iterator<Item = Point> + 'a {
+    // Where the inner points are interpolated, as `(time, flag)`, for the
+    // windows of the points computed from them.
+    let flagged: Vec<u64> = timestamps
+        .iter()
+        .zip(&interpolated)
+        .filter(|(_, f)| **f)
+        .map(|(t, _)| *t)
+        .collect();
+    let samples: super::rate::Samples<'a> = Box::new(timestamps.into_iter().zip(values).map(
+        |(ts, v)| crate::types::CounterSample {
+            ts,
+            value: crate::types::CounterValue::Float(v),
+            window: None,
+        },
+    ));
+    let rate = CounterGridRate::from_stream(
+        samples,
+        false,
+        ctx.start_ns,
+        ctx.end_ns,
+        ctx.step_ns,
+        range_ns,
+    )
+    .over_range(step_ns);
+    let rate = if increase { rate.over_increase() } else { rate };
+    let rate = match &ctx.eval_timestamps {
+        Some(points) => rate.at_points(points.clone()),
+        None => rate,
+    };
+    rate.map(move |mut p| {
+        let from = p.t.saturating_sub(range_ns);
+        let i = flagged.partition_point(|t| *t < from);
+        p.interpolated |= flagged.get(i).is_some_and(|t| *t <= p.t);
+        p
     })
 }
 
@@ -2370,11 +2490,14 @@ where
         return build_instant_fn(ctx, call, f);
     }
     if let Some(Expr::Subquery(sq)) = range_arg(call) {
-        if is_over_time(call.func.name) {
-            return build_subquery_over_time(ctx, call, sq);
+        if is_over_time(call.func.name)
+            || matches!(call.func.name, "rate" | "irate" | "increase" | "deriv")
+        {
+            return build_subquery(ctx, call, sq);
         }
         return Err(QueryError::Unsupported(format!(
-            "function {} does not take a subquery; the *_over_time functions do",
+            "function {} does not take a subquery; rate, irate, increase, deriv \
+             and the *_over_time functions do",
             call.func.name
         )));
     }
@@ -3247,6 +3370,15 @@ where
         ctx.end_ns,
         ctx.step_ns,
     ) else {
+        if ctx.counter_values && ctx.source.counter_names().iter().any(|n| n == metric_name) {
+            return Ok(build_counter_values(
+                ctx,
+                metric_name,
+                &selection,
+                read_start,
+                sample_times,
+            ));
+        }
         // A bare selector reads gauges. A counter is read through rate() or
         // irate(), and saying so beats reporting a metric the source holds as
         // missing. Asked only on this path, so a found gauge costs nothing.
@@ -3289,6 +3421,61 @@ where
         metric_name: Some(metric_name),
         metric_name_for_error: Some(metric_name.to_string()),
     })
+}
+
+/// A bare selector of counter `name` inside a subquery
+/// ([`Ctx::counter_values`]): each series' values as read, with no reset
+/// handling, placed as a gauge's are ([`GaugeStepGrid`]) and held a step, or
+/// the counter's interval when that is longer, past each sample. An integer
+/// value above 2^53 is rounded.
+fn build_counter_values<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    metric_name: &'expr str,
+    selection: &Selection,
+    read_start: u64,
+    sample_times: bool,
+) -> Built<'a>
+where
+    'expr: 'a,
+{
+    let interval_s = ctx.source.counter_interval(metric_name).max(0.0);
+    let staleness_ns = ctx.step_ns.max((interval_s * 1e9) as u64);
+    let mut counters = ctx
+        .source
+        .counters(
+            metric_name,
+            &selection.filter,
+            read_start.saturating_sub(staleness_ns),
+            ctx.end_ns,
+        )
+        .map(|c| c.series)
+        .unwrap_or_default();
+    selection.retain(&mut counters, |c| &c.labels);
+    let series: SeriesSet<'a> = counters
+        .into_iter()
+        .map(|c| {
+            let grid = GaugeStepGrid::new(
+                c.timestamps,
+                crate::types::GaugeValues::Float(c.values.to_f64()),
+                ctx.start_ns,
+                ctx.end_ns,
+                ctx.step_ns,
+                staleness_ns,
+                matches!(ctx.rate_mode, RateMode::Raw),
+            );
+            let producer = ctx.place(if sample_times {
+                grid.with_sample_times()
+            } else {
+                grid
+            });
+            LabeledSeries::new(c.labels, producer)
+        })
+        .collect();
+    Built::Series {
+        series,
+        metric_name: Some(metric_name),
+        metric_name_for_error: Some(metric_name.to_string()),
+    }
 }
 
 /// A leaf a process group's members are read for one by one.
