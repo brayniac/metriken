@@ -16,14 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   this crate's `rate(c[range])` treats a counter's samples, not as
   Prometheus does: a decrease between two points is a counter reset, with
   the later point as the increase, and the values are interpolated to the
-  window's edges, with no extrapolation. So `rate(c[1m:5s])` of a counter
-  sampled on the 5 s grid equals `rate(c[1m])`. A reset between two inner
-  points loses the increase before it, and a reset of one series in
-  `sum(c)` reads as a reset of the sum. `irate` is the rate between the
+  window's edges, with no extrapolation. So at the multiples of 5 s,
+  `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`.
+  A reset between two inner points loses the increase before it, and a
+  reset of one series in `sum(c)` reads as a reset of the sum. `irate` is the rate between the
   last two points in `(t − range, t]`. `deriv` is their least-squares slope,
   with no reset handling. The points carry no band and no metric name.
   Inside a subquery a bare counter selector now reads the counter's values
-  where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
+  where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too;
+  under these four functions it gives no value past the counter's last
+  sample or inside a gap in its samples, and with `offset` or `@` it is
+  refused.
 
 ### metriken-query 0.53.2
 

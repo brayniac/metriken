@@ -53,16 +53,21 @@
 //!   `offset` or `@`, of a scalar, or of more than 100,000 inner points per
 //!   series, and a function of a subquery other than these and the four
 //!   below, are refused. Inside a subquery a bare counter selector reads the
-//!   counter's values, as Prometheus reads them.
+//!   counter's values, held past each sample as a gauge's are; under the
+//!   four below, with no value past its last sample or in a gap, since a
+//!   held value would be taken as a sample. With `offset` or `@` it is
+//!   refused.
 //! * `rate`, `increase`, `irate` and `deriv` of a subquery take its inner
 //!   points as samples. `rate` and `increase` follow this crate's
 //!   `rate(c[r])`, not Prometheus's extrapolation: the points are a
 //!   counter's samples (a decrease is a reset, the later point the
-//!   increase), interpolated to `t − r` and `t`, so the inner grid starts at
-//!   the multiple of `s` at or before the first window's start, and a window
-//!   starts at its first point when none is within `s` before `t − r`.
-//!   Over a counter sampled on the subquery's grid, `rate(c[r:s])` is
-//!   `rate(c[r])`. A reset between two inner points loses the increase
+//!   increase), interpolated to `t − r` and `t`, so the inner grid runs
+//!   from the multiple of `s` at or before the first window's start to the
+//!   one at or after the query's end (a value does not depend on where the
+//!   query ends), and a window starts at its first point when none is
+//!   within `s` before `t − r`. There is no value past the last inner
+//!   point. At the multiples of `s`, over a counter with a sample at each,
+//!   `rate(c[r:s])` is `rate(c[r])`. A reset between two inner points loses the increase
 //!   before it, and one series' reset in `sum(c)` reads as a reset of the
 //!   sum. `irate` is the rate between the last two inner points in
 //!   `(t − r, t]`, a decrease a reset; `deriv` their least-squares slope,

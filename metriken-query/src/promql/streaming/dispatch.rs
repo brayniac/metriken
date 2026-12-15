@@ -2140,13 +2140,17 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 
 /// A function of a subquery `expr[range:step]`: `expr` evaluated on the
 /// grid at the multiples of `step` from the first after the range's start
-/// less `range` (for `rate` and `increase`, the last at or before it) to its
-/// end, then the function applied at each of the
-/// query's points to the inner points as its samples, as Prometheus
-/// evaluates one. Without `step` it is the query's step (for an instant,
-/// the source's interval, at least a second; Prometheus uses its
-/// evaluation interval). Inside the subquery a bare selector of a counter
-/// reads its values ([`build_counter_values`]). A `histogram_quantile`'s
+/// less `range` to the last at or before its end (for `rate` and
+/// `increase`, the last at or before the first and the first at or after
+/// the last), then the function applied at each of the query's points to
+/// the inner points as its samples, as Prometheus evaluates one. Without
+/// `step` it is the query's step (for an instant, the source's interval,
+/// at least a second; Prometheus uses its evaluation interval). Inside the
+/// subquery a bare selector of a counter reads its values
+/// ([`build_counter_values`]): held past each sample under a `*_over_time`,
+/// and under the other four with no point past its last sample or in a gap
+/// ([`CounterValues::Unheld`]); with `offset` or `@` it is refused. A
+/// `histogram_quantile`'s
 /// points, one per row, are taken onto the inner grid ([`on_grid`]), read
 /// from a lookback before it; the other histogram functions are refused
 /// inside a subquery.
@@ -2157,8 +2161,11 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 ///   between two points is a reset, the later point the increase, and the
 ///   reset-adjusted values are interpolated to `t − range` and `t`, with no
 ///   extrapolation; a window starts at the first point after `t − range`
-///   where there is none a step before it. Over a counter sampled on the
-///   subquery's grid they equal the selector's `rate(c[range])`.
+///   where there is none a step before it. A point past the last inner
+///   point has no value; the inner grid ending at or after the query's end,
+///   a point's value does not depend on where the query ends. At the
+///   multiples of `step`, over a counter with a sample at each, they equal
+///   the selector's `rate(c[range])`.
 /// - `irate` is the rate between the last two inner points in
 ///   `(t − range, t]`, a decrease a reset ([`ValuesIrate`]).
 /// - `deriv` is the least-squares slope of the inner points in

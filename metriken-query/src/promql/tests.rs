@@ -6649,9 +6649,7 @@ fn subquery_gap_source() -> Memory {
 /// gives no inner point past its last sample or inside a gap, where a
 /// `*_over_time`'s subquery holds its value: a held value would read as a
 /// sample with no increase. So past the end of the data (1200 s) the
-/// subquery's rate stops where the selector's does, and across a gap both
-/// interpolate between the samples either side of it, except where a
-/// window starts within a step after the gap's start.
+/// subquery's rate stops where the selector's does.
 #[test]
 fn a_rate_of_a_subquery_has_no_points_the_counter_did_not_read() {
     let engine = QueryEngine::new(Arc::new(subquery_source()));
@@ -6680,7 +6678,15 @@ fn a_rate_of_a_subquery_has_no_points_the_counter_did_not_read() {
     // would bend the slope.
     let d = range_values(&engine, "deriv(c[1m:5s])", 1205.0, 1205.0, 1.0);
     assert_eq!(d, vec![vec![(1205.0, 30.0)]]);
+}
 
+/// Across a gap in a counter's rows (1100 s to 1130 s), a subquery's inner
+/// points are only at the samples either side of it, as under
+/// [`a_rate_of_a_subquery_has_no_points_the_counter_did_not_read`], so its
+/// rate and the selector's both interpolate between those samples, except
+/// where a window starts within a step after the gap's start.
+#[test]
+fn a_rate_of_a_subquery_across_a_gap_in_a_counter() {
     let engine = QueryEngine::new(Arc::new(subquery_gap_source()));
     for (sub, sel) in [
         ("rate(c[1m:5s])", "rate(c[1m])"),
