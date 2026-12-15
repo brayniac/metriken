@@ -2491,7 +2491,7 @@ fn subquery_rate<'a>(
         None => rate,
     };
     let held = hold_points.into_iter().filter_map(move |t| {
-        held.clone().map(|mut p| {
+        held.map(|mut p| {
             p.t = t;
             p
         })
