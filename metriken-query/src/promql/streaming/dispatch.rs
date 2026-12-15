@@ -1772,6 +1772,22 @@ enum InstantFn {
     Log2,
     Log10,
     Sgn,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
+    /// Radians to degrees.
+    Deg,
+    /// Degrees to radians.
+    Rad,
     /// `round(v, to_nearest)`; `to_nearest` is 1 when omitted.
     Round(f64),
     /// `clamp(v, min, max)`, also `clamp_min` (max infinite) and
@@ -1799,6 +1815,20 @@ impl InstantFn {
             "log2" => Self::Log2,
             "log10" => Self::Log10,
             "sgn" => Self::Sgn,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "asin" => Self::Asin,
+            "acos" => Self::Acos,
+            "atan" => Self::Atan,
+            "sinh" => Self::Sinh,
+            "cosh" => Self::Cosh,
+            "tanh" => Self::Tanh,
+            "asinh" => Self::Asinh,
+            "acosh" => Self::Acosh,
+            "atanh" => Self::Atanh,
+            "deg" => Self::Deg,
+            "rad" => Self::Rad,
             "round" => Self::Round(1.0),
             "clamp" | "clamp_min" | "clamp_max" => Self::Clamp(f64::NEG_INFINITY, f64::INFINITY),
             "timestamp" => Self::Timestamp,
@@ -1832,6 +1862,20 @@ impl InstantFn {
                     v
                 }
             }
+            Self::Sin => v.sin(),
+            Self::Cos => v.cos(),
+            Self::Tan => v.tan(),
+            Self::Asin => v.asin(),
+            Self::Acos => v.acos(),
+            Self::Atan => v.atan(),
+            Self::Sinh => v.sinh(),
+            Self::Cosh => v.cosh(),
+            Self::Tanh => v.tanh(),
+            Self::Asinh => v.asinh(),
+            Self::Acosh => v.acosh(),
+            Self::Atanh => v.atanh(),
+            Self::Deg => v * 180.0 / std::f64::consts::PI,
+            Self::Rad => v * std::f64::consts::PI / 180.0,
             Self::Round(to_nearest) => {
                 let inverse = 1.0 / to_nearest;
                 (v * inverse + 0.5).floor() / inverse
@@ -2350,6 +2394,14 @@ where
         "scalar" => return build_scalar(ctx, call),
         "vector" => return build_vector(ctx, call),
         "absent" => return build_absent(ctx, call),
+        "pi" => {
+            return Ok(Built::ScalarAt(
+                eval_times(ctx)
+                    .into_iter()
+                    .map(|t| Point::at(t, std::f64::consts::PI))
+                    .collect(),
+            ))
+        }
         "time" => {
             return Ok(Built::ScalarAt(
                 eval_times(ctx)

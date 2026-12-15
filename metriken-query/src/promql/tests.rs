@@ -8266,6 +8266,24 @@ fn instant_vector_math_functions() {
         ("log2(X)", [nan, 2.0, 7f64.log2()]),
         ("log10(X)", [nan, 4f64.log10(), 7f64.log10()]),
         ("sgn(X)", [-1.0, 1.0, 1.0]),
+        ("sin(X)", [(-9f64).sin(), 4f64.sin(), 7f64.sin()]),
+        ("cos(X)", [(-9f64).cos(), 4f64.cos(), 7f64.cos()]),
+        ("tan(X)", [(-9f64).tan(), 4f64.tan(), 7f64.tan()]),
+        ("asin(X / 10)", [(-0.9f64).asin(), 0.4f64.asin(), 0.7f64.asin()]),
+        ("acos(X / 10)", [(-0.9f64).acos(), 0.4f64.acos(), 0.7f64.acos()]),
+        ("atan(X)", [(-9f64).atan(), 4f64.atan(), 7f64.atan()]),
+        ("sinh(X)", [(-9f64).sinh(), 4f64.sinh(), 7f64.sinh()]),
+        ("cosh(X)", [(-9f64).cosh(), 4f64.cosh(), 7f64.cosh()]),
+        ("tanh(X)", [(-9f64).tanh(), 4f64.tanh(), 7f64.tanh()]),
+        ("asinh(X)", [(-9f64).asinh(), 4f64.asinh(), 7f64.asinh()]),
+        ("acosh(X)", [nan, 4f64.acosh(), 7f64.acosh()]),
+        ("atanh(X / 10)", [(-0.9f64).atanh(), 0.4f64.atanh(), 0.7f64.atanh()]),
+        ("deg(X)", [-9.0 * 180.0 / std::f64::consts::PI, 4.0 * 180.0 / std::f64::consts::PI, 7.0 * 180.0 / std::f64::consts::PI]),
+        ("rad(X)", [-9.0 * std::f64::consts::PI / 180.0, 4.0 * std::f64::consts::PI / 180.0, 7.0 * std::f64::consts::PI / 180.0]),
+        // Out of domain gives NaN.
+        ("asin(X)", [nan, nan, nan]),
+        ("acos(X)", [nan, nan, nan]),
+        ("atanh(X)", [nan, nan, nan]),
         ("sgn(sqrt(X))", [nan, 1.0, 1.0]),
         ("sgn(X * 0)", [0.0, 0.0, 0.0]),
         // A NaN sample or bound gives NaN, as Go's math.Min and Max do.
@@ -8295,7 +8313,15 @@ fn instant_vector_math_functions() {
 /// `sort` and `label_join`.
 #[test]
 fn instant_vector_functions_and_the_metric_name() {
-    for query in ["abs(g)", "clamp_min(g, 1)", "timestamp(g)", "sgn(g)"] {
+    for query in [
+        "abs(g)",
+        "clamp_min(g, 1)",
+        "timestamp(g)",
+        "sgn(g)",
+        "sin(g)",
+        "deg(g)",
+        "rad(g)",
+    ] {
         let got = instant_fn_query(query).unwrap();
         assert_eq!(got.len(), 3, "{query}");
         assert!(got.iter().all(|(_, _, named)| !named), "{query}: {got:?}");
@@ -9479,4 +9505,40 @@ fn a_step_of_1_001_s_stays_on_the_millisecond() {
             off.first()
         );
     }
+}
+
+/// `pi()` is a scalar at every step, and `deg` and `rad` take scalars.
+#[test]
+fn pi_is_a_scalar_and_deg_and_rad_convert() {
+    let engine = QueryEngine::new(Arc::new(create_instant_fn_source()));
+    let scalar = |query: &str| -> Vec<f64> {
+        match engine
+            .query_range(query, 1002.0, 1005.0, 1.0)
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+        {
+            QueryResult::Matrix { result, .. } => {
+                assert_eq!(result.len(), 1, "{query}");
+                result[0].values.iter().map(|&(_, v)| v).collect()
+            }
+            other => panic!("{query}: {other:?}"),
+        }
+    };
+    for (query, want) in [
+        ("pi()", std::f64::consts::PI),
+        ("deg(pi())", 180.0),
+        ("rad(180)", std::f64::consts::PI),
+        ("sin(pi() / 2)", 1.0),
+    ] {
+        let got = scalar(query);
+        assert_eq!(got.len(), 4, "{query}: {got:?}");
+        assert!(got.iter().all(|v| same_value(*v, want)), "{query}: {got:?}");
+    }
+    let got = scalar("rad(180) == bool pi()");
+    assert!(got.iter().all(|v| *v == 1.0), "{got:?}");
+    // An instant query too.
+    let QueryResult::Scalar { result, .. } = engine.query("deg(pi())", Some(1003.0)).unwrap()
+    else {
+        panic!("not a scalar");
+    };
+    assert!(same_value(result.1, 180.0), "{result:?}");
 }

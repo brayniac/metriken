@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a per-device histogram summed from a BPF map, which `CounterHistogramGroup`
   (incremented one value at a time) cannot hold.
 
+### metriken-query (unreleased)
+
+- **Added:** the trigonometric functions `sin`, `cos`, `tan`, `asin`, `acos`,
+  `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh` and `atanh`, `deg` and
+  `rad` (instant vectors, dropping `__name__`; an input outside a function's
+  domain gives NaN), and `pi()`, a scalar at every step. They failed with
+  "requires a matrix-selector argument".
+
 ### metriken-query 0.53.1
 
 Requires metriken-storage 0.15.0.
