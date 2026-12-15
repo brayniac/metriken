@@ -49,9 +49,24 @@
 //!   `histogram_quantile`'s points, one per row, are taken onto that grid;
 //!   the other histogram functions are refused inside a subquery. The
 //!   points carry no band and no metric name (Prometheus keeps the name for
-//!   `last_over_time`), and are on the grid in raw mode too. A subquery with `offset` or `@`, of a scalar, or of more than
-//!   100,000 inner points per series, and any other function of a
-//!   subquery, are refused.
+//!   `last_over_time`), and are on the grid in raw mode too. A subquery with
+//!   `offset` or `@`, of a scalar, or of more than 100,000 inner points per
+//!   series, and a function of a subquery other than these and the four
+//!   below, are refused. Inside a subquery a bare counter selector reads the
+//!   counter's values, as Prometheus reads them.
+//! * `rate`, `increase`, `irate` and `deriv` of a subquery take its inner
+//!   points as samples. `rate` and `increase` follow this crate's
+//!   `rate(c[r])`, not Prometheus's extrapolation: the points are a
+//!   counter's samples (a decrease is a reset, the later point the
+//!   increase), interpolated to `t − r` and `t`, so the inner grid starts at
+//!   the multiple of `s` at or before the first window's start, and a window
+//!   starts at its first point when none is within `s` before `t − r`.
+//!   Over a counter sampled on the subquery's grid, `rate(c[r:s])` is
+//!   `rate(c[r])`. A reset between two inner points loses the increase
+//!   before it, and one series' reset in `sum(c)` reads as a reset of the
+//!   sum. `irate` is the rate between the last two inner points in
+//!   `(t − r, t]`, a decrease a reset; `deriv` their least-squares slope,
+//!   with no reset handling.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
 //!   `histogram_quantiles([..], h)`, `histogram_count(h)`, `histogram_sum(h)`,
 //!   `histogram_mean(h)`, `histogram_irate(h)`, and `histogram_heatmap(h)`,

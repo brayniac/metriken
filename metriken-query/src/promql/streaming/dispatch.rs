@@ -2303,18 +2303,20 @@ where
                     ctx.step_ns,
                     open_range,
                 ))),
-                (None, "deriv") => Box::new(ctx.place(
-                    GaugeDeriv::new(
-                        timestamps,
-                        values,
-                        ctx.start_ns,
-                        ctx.end_ns,
-                        ctx.step_ns,
-                        open_range,
-                        false,
-                    )
-                    .with_interpolated(interpolated),
-                )),
+                (None, "deriv") => Box::new(
+                    ctx.place(
+                        GaugeDeriv::new(
+                            timestamps,
+                            values,
+                            ctx.start_ns,
+                            ctx.end_ns,
+                            ctx.step_ns,
+                            open_range,
+                            false,
+                        )
+                        .with_interpolated(interpolated),
+                    ),
+                ),
                 // `rate` and `increase`.
                 (None, name) => Box::new(subquery_rate(
                     ctx,

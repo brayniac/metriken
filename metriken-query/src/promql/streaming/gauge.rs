@@ -104,7 +104,13 @@ macro_rules! impl_at_points {
     )+};
 }
 
-impl_at_points!(GaugeStepGrid, GaugeOverTime, GaugeIdelta, GaugeDeriv, ValuesIrate);
+impl_at_points!(
+    GaugeStepGrid,
+    GaugeOverTime,
+    GaugeIdelta,
+    GaugeDeriv,
+    ValuesIrate
+);
 
 /// Value `i` of a gauge series, as an `f64`: an integer gauge's converted,
 /// a float gauge's as stored.

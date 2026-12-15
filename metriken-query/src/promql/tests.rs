@@ -6491,7 +6491,10 @@ fn a_rate_of_a_subquery_of_a_counter_is_the_selectors_rate() {
         assert_eq!(got[0].len(), want[0].len(), "{sub}");
         for (g, w) in got[0].iter().zip(&want[0]) {
             assert_eq!(g.0, w.0, "{sub}");
-            assert!((g.1 - w.1).abs() <= 1e-9 * w.1.abs(), "{sub}: {g:?} != {w:?}");
+            assert!(
+                (g.1 - w.1).abs() <= 1e-9 * w.1.abs(),
+                "{sub}: {g:?} != {w:?}"
+            );
         }
     }
     // At 1100 s, from c's values at 1040 s (400) and 1100 s (2000).
