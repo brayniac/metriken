@@ -6565,13 +6565,14 @@ fn a_counter_reset_inside_a_subquery() {
 }
 
 /// The inner points of a subquery are at the multiples of its step, not
-/// offset from the query's time. At 1062 s, `rate(c[20s:5s])` is over the
-/// points at 1040 s, …, 1060 s, held from the last at 1060 s (the selector
-/// holds a rate past a series' last sample the same way): c is 400 at 1040 s
-/// and 800 at 1060 s, a rate of 20. Points at 1042 s, …, 1062 s would give
-/// (860 − 420)/20 = 22. At 1052 s the last two points of `irate(c[20s:5s])`
-/// are 1045 s and 1050 s (450 and 500, a rate of 10), not 1047 s and 1052 s
-/// (18).
+/// offset from the query's time. At 1062 s, `rate(c[20s:5s])` interpolates
+/// the points at 1040 s and 1045 s (400 and 450) to the window's left edge,
+/// 420, and those at 1060 s and 1065 s (800 and 950) to its right edge, 860:
+/// a rate of 22, as the selector's `rate(c[20s])` is, since c is linear
+/// between the multiples of 5 s. The point at 1065 s, past the query's end,
+/// is evaluated, so an instant query and a range ending at 1062 s or later
+/// agree. At 1052 s the last two points of `irate(c[20s:5s])` are 1045 s
+/// and 1050 s (450 and 500, a rate of 10), not 1047 s and 1052 s (18).
 #[test]
 fn a_rate_of_a_subquery_is_on_the_multiples_of_its_step() {
     let engine = QueryEngine::new(Arc::new(subquery_source()));
@@ -6585,14 +6586,190 @@ fn a_rate_of_a_subquery_is_on_the_multiples_of_its_step() {
         assert_eq!(result.len(), 1, "{q}");
         result[0].value.1
     };
-    assert_eq!(instant("rate(c[20s:5s])", 1062.0), 20.0);
-    assert_eq!(instant("increase(c[20s:5s])", 1062.0), 400.0);
+    assert_eq!(instant("rate(c[20s:5s])", 1062.0), 22.0);
+    assert_eq!(instant("rate(c[20s])", 1062.0), 22.0);
+    assert_eq!(instant("increase(c[20s:5s])", 1062.0), 440.0);
+    // The same value at 1062 s however the query ends.
+    for q in ["rate(c[20s:5s])", "increase(c[20s:5s])"] {
+        let want = instant(q, 1062.0);
+        for (start, end) in [(1062.0, 1062.0), (1060.0, 1070.0), (1055.0, 1063.0)] {
+            let got = range_values(&engine, q, start, end, 1.0);
+            let at = got[0].iter().find(|p| p.0 == 1062.0);
+            assert_eq!(at, Some(&(1062.0, want)), "{q} over [{start}, {end}]");
+        }
+    }
     assert_eq!(instant("irate(c[20s:5s])", 1052.0), 10.0);
     // A range whose start is not a multiple of the subquery's step.
     assert_eq!(
         range_values(&engine, "irate(c[20s:5s])", 1052.0, 1052.0, 1.0),
         vec![vec![(1052.0, 10.0)]]
     );
+}
+
+/// Counters read each second from 1000 s to 1200 s with no rows strictly
+/// between 1100 s and 1130 s: `c` at 10/s until 1100 s and 30/s from there
+/// (2000 at 1130 s), and `w`, the same with an acquisition window of 10 ms
+/// before each row.
+fn subquery_gap_source() -> Memory {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (0u64..=200).filter(|s| *s <= 100 || *s >= 130).collect();
+    let ts: Vec<u64> = secs.iter().map(|s| (1000 + s) * 1_000_000_000).collect();
+    let values: Vec<u64> = secs
+        .iter()
+        .map(|&s| {
+            if s <= 100 {
+                s * 10
+            } else {
+                1100 + (s - 100) * 30
+            }
+        })
+        .collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: ts.clone(),
+            values: values.iter().copied().collect(),
+            windows: None,
+        },
+    );
+    source.add_counter(
+        "w",
+        Counter {
+            labels: Labels::default(),
+            timestamps: ts.clone(),
+            values: values.into_iter().collect(),
+            windows: Some(ts.iter().map(|t| (t - 10_000_000, *t)).collect()),
+        },
+    );
+    source
+}
+
+/// Under `rate`, `increase`, `irate` and `deriv`, a counter in a subquery
+/// gives no inner point past its last sample or inside a gap, where a
+/// `*_over_time`'s subquery holds its value: a held value would read as a
+/// sample with no increase. So past the end of the data (1200 s) the
+/// subquery's rate stops where the selector's does, and across a gap both
+/// interpolate between the samples either side of it, except where a
+/// window starts within a step after the gap's start.
+#[test]
+fn a_rate_of_a_subquery_has_no_points_the_counter_did_not_read() {
+    let engine = QueryEngine::new(Arc::new(subquery_source()));
+    for (sub, sel) in [
+        ("rate(c[1m:5s])", "rate(c[1m])"),
+        ("increase(c[1m:5s])", "increase(c[1m])"),
+    ] {
+        let got = range_values(&engine, sub, 1190.0, 1210.0, 5.0);
+        let want = range_values(&engine, sel, 1190.0, 1210.0, 5.0);
+        assert_eq!(got[0].last().map(|p| p.0), Some(1200.0), "{sub}");
+        assert_eq!(got, want, "{sub}");
+        for q in [sub, sel] {
+            let QueryResult::Vector { result, .. } = engine.query(q, Some(1203.0)).unwrap() else {
+                panic!("{q}: not a vector");
+            };
+            assert!(result.is_empty(), "{q} at 1203 s: {result:?}");
+        }
+    }
+    // The last two inner points at 1205 s are 1195 s and 1200 s, a rate of
+    // 30; a value held to 1205 s would make it 0.
+    assert_eq!(
+        range_values(&engine, "irate(c[1m:5s])", 1205.0, 1205.0, 1.0),
+        vec![vec![(1205.0, 30.0)]]
+    );
+    // c rises 30/s throughout (1140 s, 1200 s]: a held point at 1205 s
+    // would bend the slope.
+    let d = range_values(&engine, "deriv(c[1m:5s])", 1205.0, 1205.0, 1.0);
+    assert_eq!(d, vec![vec![(1205.0, 30.0)]]);
+
+    let engine = QueryEngine::new(Arc::new(subquery_gap_source()));
+    for (sub, sel) in [
+        ("rate(c[1m:5s])", "rate(c[1m])"),
+        ("increase(c[1m:5s])", "increase(c[1m])"),
+    ] {
+        let mut got = range_values(&engine, sub, 1060.0, 1200.0, 5.0).remove(0);
+        let mut want = range_values(&engine, sel, 1060.0, 1200.0, 5.0).remove(0);
+        assert_eq!(got.len(), 29, "{sub}");
+        // The window at 1165 s starts at 1105 s, in the gap: the inner point
+        // at 1100 s is within the subquery's reach of a step, so the
+        // subquery interpolates its left edge across the gap, where the
+        // selector, whose reach is the counter's interval, starts it at
+        // 1130 s.
+        let (g, w) = (got.remove(21), want.remove(21));
+        assert_eq!(got, want, "{sub}");
+        let (left, right) = (1000.0 + 1000.0 / 6.0, 2000.0 + 35.0 * 30.0);
+        let (g_want, w_want) = if sub.starts_with("rate") {
+            ((right - left) / 60.0, (right - 2000.0) / 35.0)
+        } else {
+            // The selector's increase is over the part of the window read.
+            (right - left, right - 2000.0)
+        };
+        assert_eq!(g.0, 1165.0);
+        assert!((g.1 - g_want).abs() < 1e-9, "{sub}: {g:?}");
+        assert!((w.1 - w_want).abs() < 1e-9, "{sel}: {w:?}");
+    }
+    // At 1130 s the window `(1070 s, 1130 s]` holds the points at 1075 s,
+    // …, 1100 s (750 to 1000) and 1130 s (2000), a least-squares slope of
+    // 3175/139; a value held to 1105 s (1000) would make it 21.43.
+    let d = range_values(&engine, "deriv(c[1m:5s])", 1130.0, 1130.0, 1.0);
+    let slope = 3175.0 / 139.0;
+    assert!((d[0][0].1 - slope).abs() < 1e-9, "{d:?}");
+}
+
+/// A function of a subquery over an interpolated inner point is
+/// interpolated. Of the 5 s grid, `rate(w[5s])` has one point in the gap in
+/// `w`'s rows, at 1105 s, interpolated from 1100 s across it (from 1110 s to
+/// 1130 s its window starts at 1130 s, and gives none). `rate` and
+/// `increase` of the subquery are interpolated where that point is in
+/// `[t − 1m, t]` (1105 s to 1165 s), `deriv` where it is in `(t − 1m, t]`
+/// (1105 s to 1160 s), and `irate` where it is one of the last two points
+/// (1105 s to 1135 s, the point after it being at 1135 s).
+#[test]
+fn a_function_of_a_subquery_over_an_interpolated_point_is_interpolated() {
+    let engine = QueryEngine::new(Arc::new(subquery_gap_source()));
+    let flagged = |q: &str| -> Vec<f64> {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range(q, 1060.0, 1200.0, 5.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        assert_eq!(result.len(), 1, "{q}");
+        let s = &result[0];
+        let flags = s.interpolated.clone().unwrap_or_default();
+        s.values
+            .iter()
+            .zip(flags)
+            .filter(|(_, f)| *f)
+            .map(|(p, _)| p.0)
+            .collect()
+    };
+    let span =
+        |from: u64, to: u64| -> Vec<f64> { (from..=to).step_by(5).map(|t| t as f64).collect() };
+    assert_eq!(flagged("rate(w[5s])"), vec![1105.0]);
+    assert_eq!(flagged("rate(rate(w[5s])[1m:5s])"), span(1105, 1165));
+    assert_eq!(flagged("increase(rate(w[5s])[1m:5s])"), span(1105, 1165));
+    assert_eq!(flagged("deriv(rate(w[5s])[1m:5s])"), span(1105, 1160));
+    assert_eq!(flagged("irate(rate(w[5s])[1m:5s])"), span(1105, 1135));
+}
+
+/// `offset` and `@` on a counter selector inside a subquery are refused:
+/// its read does not apply them.
+#[test]
+fn a_counter_selector_in_a_subquery_refuses_offset_and_at() {
+    let engine = QueryEngine::new(Arc::new(subquery_source()));
+    for (q, modifier) in [
+        ("rate((c offset 20s)[1m:5s])", "offset"),
+        ("rate((c @ 1080)[1m:5s])", "@"),
+        ("deriv((c offset 20s)[1m:5s])", "offset"),
+        ("max_over_time((c @ 1080)[1m:5s])", "@"),
+    ] {
+        let err = engine
+            .query_range(q, 1100.0, 1100.0, 1.0)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("`{modifier}`")), "{q}: {err}");
+    }
 }
 
 /// The `*_over_time` aggregations at their edges, as Prometheus computes
