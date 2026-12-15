@@ -2161,9 +2161,12 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 ///   between two points is a reset, the later point the increase, and the
 ///   reset-adjusted values are interpolated to `t − range` and `t`, with no
 ///   extrapolation; a window starts at the first point after `t − range`
-///   where there is none a step before it. A point past the last inner
-///   point has no value; the inner grid ending at or after the query's end,
-///   a point's value does not depend on where the query ends. At the
+///   where there is none a step before it. For less than a step past the
+///   last inner point a point holds the value at that inner point, and from
+///   a step past it there is none, so an instant query at a counter's
+///   newest sample has a value; the inner grid ending at or after the
+///   query's end, a point's value does not depend on where the query ends.
+///   At the
 ///   multiples of `step`, over a counter with a sample at each, they equal
 ///   the selector's `rate(c[range])`.
 /// - `irate` is the rate between the last two inner points in
@@ -2172,8 +2175,10 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 ///   `(t − range, t]` ([`GaugeDeriv`]), with no reset handling.
 ///
 /// The points carry no band and no metric name (Prometheus keeps the name
-/// for `last_over_time` of a subquery whose points carry one); one
-/// computed from an interpolated inner point is interpolated. In raw mode
+/// for `last_over_time` of a subquery whose points carry one); one whose
+/// value reads an interpolated inner point is interpolated (for `rate` and
+/// `increase`, that includes the points the window's edges interpolate
+/// between; see [`subquery_rate`]). In raw mode
 /// the points are on the grid too. A subquery with `offset` or `@`, of a
 /// scalar, or of more than [`MAX_SUBQUERY_POINTS`] inner points per series
 /// is refused.
@@ -2380,8 +2385,18 @@ where
 /// `step_ns` apart: the selector's producer ([`CounterGridRate`]) over the
 /// points as a float counter's samples with no acquisition windows, so no
 /// band, each window starting where [`range_start`] says with a reach of
-/// one step. A point is interpolated where an inner point in `[t − range,
-/// t]` is.
+/// one step.
+///
+/// For less than a step past the last inner point, a point holds the value
+/// at the last inner point, the rate over `[last − range, last]`; from a
+/// step past it there is none. The selector's producer's own hold past the
+/// last sample depends on the query's end, so it is not used.
+///
+/// A point is interpolated where an inner point its value reads is: one in
+/// `[t − range, t]`, the last before `t − range` when it is within a step
+/// (the left edge interpolates from it), and the first after `t` (the right
+/// edge interpolates to it). A held point is interpolated where the point
+/// at the last inner point is.
 ///
 /// [`range_start`]: super::range_start
 fn subquery_rate<'a>(
@@ -2391,48 +2406,102 @@ fn subquery_rate<'a>(
     step_ns: u64,
     increase: bool,
 ) -> impl Iterator<Item = Point> + 'a {
-    // The times of the interpolated inner points, to mark the points whose
-    // windows hold one.
+    // The times of the interpolated inner points.
     let flagged: Vec<u64> = timestamps
         .iter()
         .zip(&interpolated)
         .filter(|(_, f)| **f)
         .map(|(t, _)| *t)
         .collect();
-    // No point past the last inner point: the selector's producer holds a
-    // series' last rate up to its typical spacing past its last sample,
-    // which here is a step, where the selector holds it for the counter's
-    // interval. The inner grid runs to the first multiple of the step at
-    // or after the query's end, so a point before the last inner point is
-    // between two of them.
+    let times = timestamps.clone();
+    // Whether the value at `t` reads an interpolated inner point.
+    let reads_flagged = move |t: u64| -> bool {
+        let from = t.saturating_sub(range_ns);
+        let i = times.partition_point(|s| *s <= from);
+        let lo = match i.checked_sub(1).map(|k| times[k]) {
+            Some(s) if from - s <= step_ns => s,
+            _ => from,
+        };
+        let hi = times
+            .get(times.partition_point(|s| *s < t))
+            .copied()
+            .unwrap_or(t);
+        let k = flagged.partition_point(|f| *f < lo);
+        flagged.get(k).is_some_and(|f| *f <= hi)
+    };
     let last = timestamps.last().copied().unwrap_or(0);
-    let samples: super::rate::Samples<'a> = Box::new(timestamps.into_iter().zip(values).map(
-        |(ts, v)| crate::types::CounterSample {
-            ts,
-            value: crate::types::CounterValue::Float(v),
-            window: None,
-        },
-    ));
-    let rate = CounterGridRate::from_stream(
-        samples,
-        false,
-        ctx.start_ns,
-        ctx.end_ns,
-        ctx.step_ns,
-        range_ns,
-    )
-    .over_range(step_ns);
-    let rate = if increase { rate.over_increase() } else { rate };
+    let producer = |timestamps: Vec<u64>, values: Vec<f64>, start_ns, end_ns, step| {
+        let samples: super::rate::Samples<'a> =
+            Box::new(timestamps.into_iter().zip(values).map(|(ts, v)| {
+                crate::types::CounterSample {
+                    ts,
+                    value: crate::types::CounterValue::Float(v),
+                    window: None,
+                }
+            }));
+        let rate = CounterGridRate::from_stream(samples, false, start_ns, end_ns, step, range_ns)
+            .over_range(step_ns);
+        if increase {
+            rate.over_increase()
+        } else {
+            rate
+        }
+    };
+    // The value at the last inner point, held for less than a step past it.
+    let held = producer(timestamps.clone(), values.clone(), last, last, 1)
+        .at_points(std::sync::Arc::from([last]))
+        .next()
+        .map(|mut p| {
+            p.interpolated |= reads_flagged(last);
+            p
+        });
+    let hold_end = last.saturating_add(step_ns);
+    let in_hold = move |t: u64| t > last && t < hold_end;
+    let (start_ns, end_ns, query_step) = (ctx.start_ns, ctx.end_ns, ctx.step_ns);
+    // The query's points in the hold, in the order the producer gives them.
+    let hold_points: Vec<u64> = match (&held, &ctx.eval_timestamps) {
+        (None, _) => Vec::new(),
+        (Some(_), Some(points)) => {
+            let mut out: Vec<u64> = Vec::new();
+            for &t in points.iter() {
+                if t >= start_ns && t <= end_ns && in_hold(t) && out.last().is_none_or(|p| *p < t) {
+                    out.push(t);
+                }
+            }
+            out
+        }
+        (Some(_), None) => {
+            let mut out = Vec::new();
+            let mut t = start_ns;
+            while t <= end_ns && t < hold_end {
+                if in_hold(t) {
+                    out.push(t);
+                }
+                match t.checked_add(query_step) {
+                    Some(next) if query_step > 0 => t = next,
+                    _ => break,
+                }
+            }
+            out
+        }
+    };
+    let rate = producer(timestamps, values, start_ns, end_ns, query_step);
     let rate = match &ctx.eval_timestamps {
         Some(points) => rate.at_points(points.clone()),
         None => rate,
     };
-    rate.take_while(move |p| p.t <= last).map(move |mut p| {
-        let from = p.t.saturating_sub(range_ns);
-        let i = flagged.partition_point(|t| *t < from);
-        p.interpolated |= flagged.get(i).is_some_and(|t| *t <= p.t);
-        p
-    })
+    let held = hold_points.into_iter().filter_map(move |t| {
+        held.clone().map(|mut p| {
+            p.t = t;
+            p
+        })
+    });
+    rate.take_while(move |p| p.t <= last)
+        .map(move |mut p| {
+            p.interpolated |= reads_flagged(p.t);
+            p
+        })
+        .chain(held)
 }
 
 /// `rows` (time, value), one per histogram row, taken onto the multiples of
