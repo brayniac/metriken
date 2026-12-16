@@ -11,7 +11,10 @@
 //!   samples in raw mode.
 //! * `avg_over_time(metric[range])` / `idelta(metric[range])` — gauge
 //!   producers; `deriv(metric[range])` — the slope of a gauge's or a
-//!   counter's values.
+//!   counter's values; `delta`, `changes`, `resets` and
+//!   `predict_linear(metric[range], s)` — of a gauge's or a counter's values
+//!   ([`RangeFn`]); `absent_over_time(metric[range])` — 1 where no series
+//!   has a sample in the window.
 //! * `histogram_quantile(q, metric)` and `histogram_quantile(q, sum [by |
 //!   without (..)] (metric))` — single-quantile histogram extraction, per
 //!   group of summed series. Output is `Built::Materialized` since the
@@ -22,7 +25,8 @@
 //! * `topk/bottomk(k, ...) [by | without (..)]` — the `k` series per group
 //!   with the largest or smallest value at each step; `k` a number, or
 //!   arithmetic on numbers.
-//! * `lhs OP rhs` where OP ∈ {`+`, `-`, `*`, `/`} — binary ops
+//! * `-expr` — every value negated, a band flipped.
+//! * `lhs OP rhs` where OP ∈ {`+`, `-`, `*`, `/`, `^`, `%`, `atan2`} — binary ops
 //!   between two series sets or between a series set and a number
 //!   literal. Honors `on(..)` and `ignoring(..)` matching modifiers.
 //!   With no modifier, an unmatched left set is broadcast against a
@@ -33,10 +37,16 @@
 //! * `label_join(v, dst, separator, src...)` — sets `dst` to the `src`
 //!   values joined by `separator`.
 //! * `abs`, `ceil`, `floor`, `round(v [, to_nearest])`, `clamp`, `clamp_min`,
-//!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn` — the function
-//!   of each point of an instant vector, without `__name__`; `timestamp(v)`
-//!   — the time in seconds of the sample behind each point over a selector,
-//!   else of the point.
+//!   `clamp_max`, `sqrt`, `exp`, `ln`, `log2`, `log10`, `sgn`, `sin`, `cos`,
+//!   `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`,
+//!   `atanh`, `deg`, `rad` — the function of each point of an instant vector,
+//!   without `__name__`; `timestamp(v)` — the time in seconds of the sample
+//!   behind each point over a selector, else of the point.
+//! * `day_of_week`, `day_of_month`, `days_in_month`, `day_of_year`, `hour`,
+//!   `minute`, `month`, `year` — the UTC calendar field of each point of an
+//!   instant vector of Unix seconds, without `__name__`; with no argument,
+//!   of the evaluation time.
+//! * `time()` and `pi()` — a scalar at each evaluation time.
 //! * `sort(v)` and `sort_desc(v)` — order the series of an instant query by
 //!   value; a range query is returned unchanged.
 //! * `NumberLiteral` — produces a `Built::Scalar`; usable on either
@@ -51,8 +61,8 @@ use crate::promql::streaming::{
     aggregate, braces, collect_to_matrix, count_values, distinct_label_sets, interval_binop,
     matrix_grouped_op, matrix_matrix_op, matrix_scalar_op, matrix_set_op, select_k, AggOp,
     AtPoints, BinOp, CounterGridRate, CounterPairwiseRate, GaugeDeriv, GaugeIdelta, GaugeOverTime,
-    GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick, Point,
-    Reducer, SeriesSet, SetOp, ValuesIrate,
+    GaugeRangeFn, GaugeStepGrid, GroupBy, Join, LabeledSeries, MatchSpec, OneSide, OverTime, Pick,
+    Point, RangeFn, Reducer, SeriesSet, SetOp, ValuesIrate,
 };
 use crate::promql::Selection;
 use crate::promql::{nothing_read, MatrixSample, MetricKind, QueryError, QueryResult};
@@ -1137,10 +1147,37 @@ where
         Expr::MatrixSelector(_) => Err(QueryError::Unsupported(
             "bare matrix selector cannot be evaluated; wrap in rate/irate/etc.".to_string(),
         )),
+        Expr::Unary(u) => build_negate(ctx, &u.expr),
         other => Err(QueryError::Unsupported(format!(
             "expression shape not supported: {other:?}"
         ))),
     }
+}
+
+/// `-expr`: every value times -1, which flips a band exactly. As for the
+/// arithmetic operators, a series loses its metric name; a
+/// `histogram_quantile` result keeps it, as it does under `* -1`.
+fn build_negate<'a, 'expr>(ctx: &'a Ctx<'a>, expr: &'expr Expr) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let raw = matches!(ctx.rate_mode, RateMode::Raw);
+    let op = BinOp::Mul;
+    Ok(match build(ctx, expr)? {
+        Built::Scalar(v) => Built::Scalar(-v),
+        Built::ScalarAt(points) => {
+            Built::ScalarAt(points.into_iter().map(|p| Point::at(p.t, -p.v)).collect())
+        }
+        Built::Series { series, .. } => Built::Series {
+            series: matrix_scalar_op(series, op, -1.0, false, raw),
+            metric_name: None,
+            metric_name_for_error: None,
+        },
+        Built::Materialized { result, name } => Built::Materialized {
+            result: scalar_op_matrix(result, op, -1.0, false),
+            name,
+        },
+    })
 }
 
 fn build_aggregate<'a, 'expr>(
@@ -1793,6 +1830,22 @@ enum InstantFn {
     Log2,
     Log10,
     Sgn,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
+    /// `deg(v)`: radians to degrees.
+    Deg,
+    /// `rad(v)`: degrees to radians.
+    Rad,
     /// `round(v, to_nearest)`; `to_nearest` is 1 when omitted.
     Round(f64),
     /// `clamp(v, min, max)`, also `clamp_min` (max infinite) and
@@ -1800,6 +1853,8 @@ enum InstantFn {
     Clamp(f64, f64),
     /// `timestamp(v)`.
     Timestamp,
+    /// `day_of_week(v)` and the other date functions.
+    Date(DateField),
     /// `sort(v)` (`true` descending for `sort_desc`).
     Sort {
         descending: bool,
@@ -1820,9 +1875,31 @@ impl InstantFn {
             "log2" => Self::Log2,
             "log10" => Self::Log10,
             "sgn" => Self::Sgn,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "asin" => Self::Asin,
+            "acos" => Self::Acos,
+            "atan" => Self::Atan,
+            "sinh" => Self::Sinh,
+            "cosh" => Self::Cosh,
+            "tanh" => Self::Tanh,
+            "asinh" => Self::Asinh,
+            "acosh" => Self::Acosh,
+            "atanh" => Self::Atanh,
+            "deg" => Self::Deg,
+            "rad" => Self::Rad,
             "round" => Self::Round(1.0),
             "clamp" | "clamp_min" | "clamp_max" => Self::Clamp(f64::NEG_INFINITY, f64::INFINITY),
             "timestamp" => Self::Timestamp,
+            "day_of_week" => Self::Date(DateField::DayOfWeek),
+            "day_of_month" => Self::Date(DateField::DayOfMonth),
+            "days_in_month" => Self::Date(DateField::DaysInMonth),
+            "day_of_year" => Self::Date(DateField::DayOfYear),
+            "hour" => Self::Date(DateField::Hour),
+            "minute" => Self::Date(DateField::Minute),
+            "month" => Self::Date(DateField::Month),
+            "year" => Self::Date(DateField::Year),
             "sort" => Self::Sort { descending: false },
             "sort_desc" => Self::Sort { descending: true },
             _ => return None,
@@ -1844,6 +1921,20 @@ impl InstantFn {
             Self::Ln => v.ln(),
             Self::Log2 => v.log2(),
             Self::Log10 => v.log10(),
+            Self::Sin => v.sin(),
+            Self::Cos => v.cos(),
+            Self::Tan => v.tan(),
+            Self::Asin => v.asin(),
+            Self::Acos => v.acos(),
+            Self::Atan => v.atan(),
+            Self::Sinh => v.sinh(),
+            Self::Cosh => v.cosh(),
+            Self::Tanh => v.tanh(),
+            Self::Asinh => v.asinh(),
+            Self::Acosh => v.acosh(),
+            Self::Atanh => v.atanh(),
+            Self::Deg => v * 180.0 / std::f64::consts::PI,
+            Self::Rad => v * std::f64::consts::PI / 180.0,
             Self::Sgn => {
                 if v < 0.0 {
                     -1.0
@@ -1864,15 +1955,75 @@ impl InstantFn {
                     v.min(max).max(min)
                 }
             }
+            Self::Date(field) => field.of(v),
             Self::Timestamp | Self::Sort { .. } => v,
         }
     }
 }
 
+/// The UTC calendar field a date function (`hour`, `year`, ...) returns.
+#[derive(Clone, Copy, Debug)]
+enum DateField {
+    DayOfWeek,
+    DayOfMonth,
+    DaysInMonth,
+    DayOfYear,
+    Hour,
+    Minute,
+    Month,
+    Year,
+}
+
+impl DateField {
+    /// The field of the Unix time `v`, in seconds. As Prometheus's
+    /// `dateWrapper` does: `v` is floored to a whole second (so -0.5 is
+    /// 1969-12-31 23:59:59) and converted to an integer. Go leaves that
+    /// conversion of NaN and infinities to the platform; here NaN is 0
+    /// (1970-01-01 00:00:00) and the infinities are clamped to ±2^55 seconds.
+    fn of(self, v: f64) -> f64 {
+        // `as` saturates and maps NaN to 0. Bound the day count so the
+        // arithmetic below cannot overflow.
+        let secs = (v.floor() as i64).clamp(-(1 << 55), 1 << 55);
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        // Howard Hinnant's civil_from_days.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let dim = match month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        let r = match self {
+            Self::DayOfWeek => (days + 4).rem_euclid(7),
+            Self::DayOfMonth => day,
+            Self::DaysInMonth => dim,
+            Self::DayOfYear => {
+                const CUM: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+                CUM[month as usize - 1] + day + i64::from(leap && month > 2)
+            }
+            Self::Hour => rem / 3600,
+            Self::Minute => rem % 3600 / 60,
+            Self::Month => month,
+            Self::Year => year,
+        };
+        r as f64
+    }
+}
+
 /// A function of one instant vector ([`InstantFn`]): the function of each
 /// point's value, from a vector `v` of any shape (a selector, an
-/// aggregation, `rate(..)`). The math functions and `timestamp` drop the
-/// name, as Prometheus does, and do not keep bands or rate edges: a bound on
+/// aggregation, `rate(..)`). The math and date functions and `timestamp` drop
+/// the name, as Prometheus does, and do not keep bands or rate edges: a bound on
 /// the argument is not one on the result. A point of a series that is
 /// interpolated stays so; a timing point passes unchanged.
 ///
@@ -2585,6 +2736,15 @@ where
         "scalar" => return build_scalar(ctx, call),
         "vector" => return build_vector(ctx, call),
         "absent" => return build_absent(ctx, call),
+        "absent_over_time" => return build_absent_over_time(ctx, call),
+        "pi" => {
+            return Ok(Built::ScalarAt(
+                eval_times(ctx)
+                    .into_iter()
+                    .map(|t| Point::at(t, std::f64::consts::PI))
+                    .collect(),
+            ))
+        }
         "time" => {
             return Ok(Built::ScalarAt(
                 eval_times(ctx)
@@ -2600,6 +2760,24 @@ where
     }
     if call.func.name == "label_join" {
         return build_label_join(ctx, call);
+    }
+    if let (Some(InstantFn::Date(field)), true) =
+        (InstantFn::of(call.func.name), call.args.args.is_empty())
+    {
+        // No argument is `f(vector(time()))`: one series, no labels, and the
+        // field of the time each point is reported at.
+        let points: Vec<Point> = eval_times(ctx)
+            .into_iter()
+            .map(|t| Point::at(t, field.of(crate::time::secs(t))))
+            .collect();
+        return Ok(Built::Series {
+            series: vec![LabeledSeries::new(
+                crate::labels::Labels::default(),
+                points.into_iter(),
+            )],
+            metric_name: None,
+            metric_name_for_error: None,
+        });
     }
     if let Some(f) = InstantFn::of(call.func.name) {
         return build_instant_fn(ctx, call, f);
@@ -2621,9 +2799,13 @@ where
             call.func.name,
             "rate" | "irate" | "increase" | "idelta" | "deriv"
         ) || is_over_time(call.func.name)
+            || is_range_fn(call.func.name)
         {
             return build_per_source(ctx, groups, Leaf::Call(call));
         }
+    }
+    if is_range_fn(call.func.name) {
+        return build_range_fn(ctx, call, range_fn(call)?);
     }
 
     let Some(first) = range_arg(call) else {
@@ -2860,40 +3042,14 @@ where
         "deriv" => {
             // The slope of the values in `[t - range, t]`: a gauge's, or a
             // counter's as read (no reset handling), as in PromQL.
-            let mut values: Vec<(crate::labels::Labels, Vec<u64>, Vec<f64>)> = if let Some(gauges) =
-                ctx.source
-                    .gauges(metric_name, filter, data_start, ctx.end_ns)
-            {
-                gauges
-                    .series
-                    .into_iter()
-                    .map(|g| (g.labels, g.timestamps, g.values.to_f64()))
-                    .collect()
-            } else if let Some(counters) =
-                ctx.source
-                    .counters(metric_name, filter, data_start, ctx.end_ns)
-            {
-                counters
-                    .series
-                    .into_iter()
-                    .map(|c| (c.labels, c.timestamps, c.values.to_f64()))
-                    .collect()
-            } else {
-                // Nothing matched: empty, unless the source holds the name
-                // as neither a gauge nor a counter.
-                let kind = if ctx.source.counter_names().iter().any(|n| n == metric_name) {
-                    MetricKind::Counter
-                } else {
-                    MetricKind::Gauge
-                };
-                nothing_read(ctx.source, metric_name, kind)?;
+            let Some(values) = gauge_or_counter_values(ctx, metric_name, &selection, data_start)?
+            else {
                 return Ok(Built::Series {
                     series: Vec::new(),
                     metric_name: Some(metric_name),
                     metric_name_for_error: None,
                 });
             };
-            selection.retain(&mut values, |(labels, _, _)| labels);
             let series: SeriesSet<'a> = values
                 .into_iter()
                 .map(|(labels, timestamps, values)| {
@@ -2919,6 +3075,243 @@ where
             "function not supported: {other}"
         ))),
     }
+}
+
+/// Each series of `metric_name` that `selection` selects, read from
+/// `data_start` to the range's end as a gauge, or as a counter where the
+/// source holds no gauge of that name: its labels, timestamps and values as
+/// read (no reset handling). `None` where nothing matched and the source
+/// holds the name as a gauge or a counter; an error where it holds neither.
+#[allow(clippy::type_complexity)]
+fn gauge_or_counter_values(
+    ctx: &Ctx<'_>,
+    metric_name: &str,
+    selection: &Selection,
+    data_start: u64,
+) -> Result<Option<Vec<(crate::labels::Labels, Vec<u64>, Vec<f64>)>>, QueryError> {
+    let filter = &selection.filter;
+    let mut values: Vec<(crate::labels::Labels, Vec<u64>, Vec<f64>)> = if let Some(gauges) = ctx
+        .source
+        .gauges(metric_name, filter, data_start, ctx.end_ns)
+    {
+        gauges
+            .series
+            .into_iter()
+            .map(|g| (g.labels, g.timestamps, g.values.to_f64()))
+            .collect()
+    } else if let Some(counters) = ctx
+        .source
+        .counters(metric_name, filter, data_start, ctx.end_ns)
+    {
+        counters
+            .series
+            .into_iter()
+            .map(|c| (c.labels, c.timestamps, c.values.to_f64()))
+            .collect()
+    } else {
+        // Nothing matched: empty, unless the source holds the name as
+        // neither a gauge nor a counter.
+        let kind = if ctx.source.counter_names().iter().any(|n| n == metric_name) {
+            MetricKind::Counter
+        } else {
+            MetricKind::Gauge
+        };
+        nothing_read(ctx.source, metric_name, kind)?;
+        return Ok(None);
+    };
+    selection.retain(&mut values, |(labels, _, _)| labels);
+    Ok(Some(values))
+}
+
+/// Whether `name` is a function [`build_range_fn`] evaluates.
+fn is_range_fn(name: &str) -> bool {
+    name == "predict_linear" || RangeFn::of(name).is_some()
+}
+
+/// The [`RangeFn`] of `call`, one [`is_range_fn`] names. A
+/// `predict_linear`'s offset must be a constant ([`constant`]).
+fn range_fn(call: &parser::Call) -> Result<RangeFn, QueryError> {
+    if let Some(f) = RangeFn::of(call.func.name) {
+        return Ok(f);
+    }
+    match call.args.args.get(1).and_then(|a| constant(a)) {
+        Some(secs) => Ok(RangeFn::PredictLinear(secs)),
+        None => Err(QueryError::Unsupported(
+            "predict_linear takes a constant number of seconds as its second argument: \
+             numbers combined with + - * / ^ %, in parentheses or negated, as in \
+             predict_linear(x[5m], 600) or predict_linear(x[6h], 4*3600)"
+                .to_string(),
+        )),
+    }
+}
+
+/// The value of `e` where it is a constant: numbers combined with `+`,
+/// `-`, `*`, `/`, `^` and `%`, in parentheses or negated, with IEEE float
+/// arithmetic as PromQL's scalar operators have (`1/0` is `+Inf`). `None`
+/// for anything else, a scalar that varies with time (`time()`,
+/// `scalar(..)`) included.
+fn constant(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::NumberLiteral(n) => Some(n.val),
+        Expr::Paren(p) => constant(&p.expr),
+        Expr::Unary(u) => constant(&u.expr).map(|v| -v),
+        Expr::Binary(b) => {
+            let (l, r) = (constant(&b.lhs)?, constant(&b.rhs)?);
+            match b.op.to_string().as_str() {
+                "+" => Some(l + r),
+                "-" => Some(l - r),
+                "*" => Some(l * r),
+                "/" => Some(l / r),
+                "^" => Some(l.powf(r)),
+                "%" => Some(l % r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `f(name[range])` ([`RangeFn`]) over a gauge, or a counter as read, at
+/// each evaluation time (each sample in raw mode), without `__name__`.
+fn build_range_fn<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+    f: RangeFn,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let Some(first) = range_arg(call) else {
+        return Err(QueryError::Unsupported(format!(
+            "function {} requires arguments",
+            call.func.name
+        )));
+    };
+    let Expr::MatrixSelector(sel) = first else {
+        return Err(QueryError::Unsupported(format!(
+            "function {} requires a matrix-selector argument",
+            call.func.name
+        )));
+    };
+    let metric_name = sel
+        .vs
+        .name
+        .as_deref()
+        .ok_or_else(|| QueryError::ParseError("Matrix selector missing name".to_string()))?;
+    let selection = Selection::new(Some(metric_name), &sel.vs.matchers);
+    let range_ns = sel.range.as_nanos() as u64;
+    // A point at `t` reads `[t - range, t]`; raw reads as `raw_read_back`
+    // says.
+    let data_start = match ctx.rate_mode {
+        RateMode::Grid => ctx.start_ns.saturating_sub(range_ns),
+        RateMode::Raw => ctx.start_ns.saturating_sub(raw_read_back(ctx, range_ns)),
+    };
+    let values = gauge_or_counter_values(ctx, metric_name, &selection, data_start)?;
+    let series: SeriesSet<'a> = values
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(labels, timestamps, values)| {
+            let producer = ctx.place(GaugeRangeFn::new(
+                timestamps,
+                values,
+                ctx.start_ns,
+                ctx.end_ns,
+                ctx.step_ns,
+                range_ns,
+                matches!(ctx.rate_mode, RateMode::Raw),
+                f,
+            ));
+            LabeledSeries::new(labels, producer)
+        })
+        .collect();
+    Ok(Built::Series {
+        series,
+        metric_name: None,
+        metric_name_for_error: Some(metric_name.to_string()),
+    })
+}
+
+/// `absent_over_time(sel[range])`: 1 at each evaluation time where no
+/// series `sel` selects has a sample in `[t - range, t]`, as one series
+/// with the labels [`absent_labels`] derives from `sel`'s matchers, as
+/// `absent(sel)` has. Over process groups every source of every group is
+/// read alone and their samples pooled: a sample of any copy is a sample,
+/// where a value's member choice ([`build_per_source`]) would leave a
+/// window with samples empty once it is an interval past a member's rows
+/// (S5). A metric the source does not hold has no samples, so the result
+/// is 1 at every evaluation time; a name the source holds as a histogram
+/// (or a gauge histogram) is a `QueryError::Unsupported` error, as the
+/// range functions give for it, since the samples read are a gauge's or a
+/// counter's.
+fn build_absent_over_time<'a, 'expr>(
+    ctx: &'a Ctx<'a>,
+    call: &'expr parser::Call,
+) -> Result<Built<'a>, QueryError>
+where
+    'expr: 'a,
+{
+    let Some(Expr::MatrixSelector(sel)) = only_arg(call) else {
+        return Err(QueryError::Unsupported(
+            "absent_over_time takes one matrix selector, as in absent_over_time(x[5m])".to_string(),
+        ));
+    };
+    let range_ns = sel.range.as_nanos() as u64;
+    let sources: Vec<&dyn DataSource> = match ctx.groups {
+        None => vec![ctx.source],
+        Some(groups) => groups
+            .parts
+            .iter()
+            .flat_map(|part| match part {
+                per_source::Part::Single(s) => vec![s.as_ref()],
+                per_source::Part::Group(members) => {
+                    members.iter().map(|m| m.raw.as_ref()).collect()
+                }
+            })
+            .collect(),
+    };
+    // The times of each window's sample count ([`RangeFn::Count`]).
+    let mut times: Vec<u64> = Vec::new();
+    for source in sources {
+        let one = ctx.over(source);
+        match build_range_fn(&one, call, RangeFn::Count) {
+            Ok(Built::Series { series, .. }) => times.extend(
+                series
+                    .into_iter()
+                    .flat_map(|ls| ls.iter.filter(|p| !p.timing).map(|p| p.t)),
+            ),
+            Ok(_) | Err(QueryError::MetricNotFound(_)) => {}
+            Err(e) => return Err(e),
+        };
+    }
+    // A count point is where its window holds a sample: on the grid, the
+    // point at `t` is the window ending at `t`; in raw mode each sample
+    // has one, so a window holds a sample where a point is in it.
+    let raw = matches!(ctx.rate_mode, RateMode::Raw);
+    times.sort_unstable();
+    times.dedup();
+    let points: Vec<Point> = eval_times(ctx)
+        .into_iter()
+        .filter(|&t| {
+            let from = if raw { t.saturating_sub(range_ns) } else { t };
+            let i = times.partition_point(|&x| x < from);
+            !times.get(i).is_some_and(|&x| x <= t)
+        })
+        .map(|t| Point::at(t, 1.0))
+        .collect();
+    let labels = if sel.vs.matchers.or_matchers.is_empty() {
+        absent_labels(&sel.vs.matchers.matchers)
+    } else {
+        crate::labels::Labels::default()
+    };
+    let series = match points.is_empty() {
+        true => Vec::new(),
+        false => vec![LabeledSeries::new(labels, points.into_iter())],
+    };
+    Ok(Built::Series {
+        series,
+        metric_name: None,
+        metric_name_for_error: None,
+    })
 }
 
 /// The evaluation times of the range: the explicit evaluation timestamps in
@@ -3666,6 +4059,8 @@ impl<'e> Leaf<'e> {
             Leaf::Call(call) => match call.func.name {
                 "rate" | "irate" | "increase" => true,
                 "deriv" => source.counter_names().iter().any(|n| n == name),
+                // `gauge_or_counter_values` reads a gauge where there is one.
+                f if is_range_fn(f) => !source.gauge_names().iter().any(|n| n == name),
                 _ => false,
             },
             Leaf::Selector(_) => false,
@@ -3681,6 +4076,7 @@ impl<'e> Leaf<'e> {
             Leaf::Call(call) => match call.func.name {
                 "rate" | "irate" | "increase" => counter(),
                 "deriv" => counter() || gauge(),
+                f if is_range_fn(f) => counter() || gauge(),
                 _ => gauge(),
             },
             Leaf::Selector(_) => gauge(),
@@ -3788,6 +4184,19 @@ where
                 members.iter().filter(|m| held(m.source.as_ref())).collect()
             }
         };
+        // A range function that compares a window's samples with each other
+        // (`resets`, `changes`, `delta`, `predict_linear`) reads each
+        // source's epochs as one member, so a window spanning a restart
+        // sees the drop at it. Different sources are still members apart,
+        // one answering each point.
+        let joined: Vec<per_source::Member>;
+        let members: Vec<&per_source::Member> = match leaf {
+            Leaf::Call(call) if is_range_fn(call.func.name) => {
+                joined = per_source::join_epochs(&members);
+                joined.iter().collect()
+            }
+            _ => members,
+        };
         if members.is_empty() {
             continue;
         }
@@ -3878,6 +4287,7 @@ where
     }
     let metric_name = match leaf {
         Leaf::Call(call) if call.func.name == "deriv" => Some("deriv"),
+        Leaf::Call(call) if is_range_fn(call.func.name) => None,
         _ => Some(name),
     };
     Ok(Built::Series {
