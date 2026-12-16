@@ -2420,12 +2420,9 @@ where
     } else {
         CounterValues::Unheld
     };
-    /// One inner series: its labels, and its points' times, values and
-    /// interpolated flags.
-    type Inner = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
     // The inner expression's points from `from` to `to`, read from the
     // lookback before `from`.
-    let evaluate = |from: u64, to: u64| -> Result<Vec<Inner>, QueryError> {
+    let evaluate = |from: u64, to: u64| -> Result<Vec<InnerSeries>, QueryError> {
         if from > to {
             return Ok(Vec::new());
         }
@@ -2586,6 +2583,10 @@ where
 /// One inner point: its time, value and interpolated flag.
 type InnerPoint = (u64, f64, bool);
 
+/// One inner series of a subquery: its labels, and its points' times,
+/// values and interpolated flags.
+type InnerSeries = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
+
 /// Each of `series`' first inner point after `after_ns`, found by
 /// evaluating the inner expression (`evaluate(from, to)`, its points from
 /// `from` to `to`) past it, as far as the selector's `rate` reads a
@@ -2598,16 +2599,10 @@ type InnerPoint = (u64, f64, bool);
 /// stretch read. A series with no point by then has `None`: its data ends.
 fn lookahead(
     ctx: &Ctx<'_>,
-    series: &[(crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>)],
+    series: &[InnerSeries],
     after_ns: u64,
     step_ns: u64,
-    mut evaluate: impl FnMut(
-        u64,
-        u64,
-    ) -> Result<
-        Vec<(crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>)>,
-        QueryError,
-    >,
+    mut evaluate: impl FnMut(u64, u64) -> Result<Vec<InnerSeries>, QueryError>,
 ) -> Result<Vec<Option<InnerPoint>>, QueryError> {
     let mut found: Vec<Option<InnerPoint>> = vec![None; series.len()];
     let (source, span) = ctx.next_from();
