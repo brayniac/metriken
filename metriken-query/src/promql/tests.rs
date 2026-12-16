@@ -6611,8 +6611,15 @@ fn a_rate_of_a_subquery_is_on_the_multiples_of_its_step() {
 /// (2000 at 1130 s), and `w`, the same with an acquisition window of 10 ms
 /// before each row.
 fn subquery_gap_source() -> Memory {
+    subquery_gap_source_to(1200)
+}
+
+/// [`subquery_gap_source`] with its rows ending at `last` s.
+fn subquery_gap_source_to(last: u64) -> Memory {
     let mut source = Memory::new(1000);
-    let secs: Vec<u64> = (0u64..=200).filter(|s| *s <= 100 || *s >= 130).collect();
+    let secs: Vec<u64> = (0u64..=last - 1000)
+        .filter(|s| *s <= 100 || *s >= 130)
+        .collect();
     let ts: Vec<u64> = secs.iter().map(|s| (1000 + s) * 1_000_000_000).collect();
     let values: Vec<u64> = secs
         .iter()
@@ -6662,16 +6669,17 @@ fn a_rate_of_a_subquery_has_no_points_the_counter_did_not_read() {
         assert_eq!(got[0].last().map(|p| p.0), Some(1200.0), "{sub}");
         assert_eq!(got, want, "{sub}");
     }
-    // The last two inner points at 1205 s are 1195 s and 1200 s, a rate of
-    // 30; a value held to 1205 s would make it 0.
+    // The last two inner points at 1204 s are 1195 s and 1200 s, a rate of
+    // 30; an inner point held to 1204 s would make it 0. From 1205 s, a
+    // step past the last inner point, there is none.
     assert_eq!(
-        range_values(&engine, "irate(c[1m:5s])", 1205.0, 1205.0, 1.0),
-        vec![vec![(1205.0, 30.0)]]
+        range_values(&engine, "irate(c[1m:5s])", 1204.0, 1205.0, 1.0),
+        vec![vec![(1204.0, 30.0)]]
     );
-    // c rises 30/s throughout (1140 s, 1200 s]: a held point at 1205 s
-    // would bend the slope.
-    let d = range_values(&engine, "deriv(c[1m:5s])", 1205.0, 1205.0, 1.0);
-    assert_eq!(d, vec![vec![(1205.0, 30.0)]]);
+    // c rises 30/s throughout (1144 s, 1200 s]: an inner point held to
+    // 1204 s would bend the slope.
+    let d = range_values(&engine, "deriv(c[1m:5s])", 1204.0, 1205.0, 1.0);
+    assert_eq!(d, vec![vec![(1204.0, 30.0)]]);
 }
 
 /// A counter `c` read each second from 1000 s to `last` s, at 10/s until
@@ -6840,6 +6848,193 @@ fn a_function_of_a_subquery_over_an_interpolated_point_is_interpolated() {
     }
     assert_eq!(flagged("deriv(rate(w[5s])[1m:5s])"), span(1105, 1160));
     assert_eq!(flagged("irate(rate(w[5s])[1m:5s])"), span(1105, 1135));
+}
+
+/// The value of `q` at `t` of an instant query, if any.
+fn instant_value(engine: &QueryEngine, q: &str, t: f64) -> Option<f64> {
+    let QueryResult::Vector { result, .. } = engine
+        .query(q, Some(t))
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+    else {
+        panic!("{q}: not a vector");
+    };
+    assert!(result.len() <= 1, "{q}");
+    result.first().map(|s| s.value.1)
+}
+
+/// A query ending inside a gap in a counter's rows (1100 s to 1130 s) reads
+/// past its end to the first inner point after the gap, as a longer query
+/// does: every point from 1095 s to 1135 s is the same in a range ending at
+/// 1106 s, 1110 s, 1129 s or 1300 s and in an instant query, for the four
+/// functions over the counter and `rate` over a rate of it. So within the
+/// gap `rate(c[1m:5s])` interpolates to the inner point at 1130 s, as
+/// `rate(c[1m])` interpolates to the sample there.
+#[test]
+fn a_function_of_a_subquery_does_not_depend_on_a_query_ending_in_a_gap() {
+    let engine = QueryEngine::new(Arc::new(subquery_gap_source()));
+    for q in [
+        "rate(c[1m:5s])",
+        "increase(c[1m:5s])",
+        "irate(c[1m:5s])",
+        "deriv(c[1m:5s])",
+        "rate(rate(w[5s])[1m:5s])",
+        "increase(rate(w[5s])[1m:5s])",
+    ] {
+        let full = range_values(&engine, q, 1095.0, 1300.0, 1.0).remove(0);
+        let want = |t: f64| full.iter().find(|p| p.0 == t).map(|p| p.1);
+        // The points from 1101 s to 1104 s read the inner point at 1105 s,
+        // or past the gap.
+        assert!((1095..=1135).all(|t| want(t as f64).is_some()), "{q}");
+        for end in [1106.0, 1110.0, 1129.0] {
+            let got = range_values(&engine, q, 1095.0, end, 1.0).remove(0);
+            let want: Vec<(f64, f64)> = full.iter().copied().filter(|p| p.0 <= end).collect();
+            assert_eq!(got, want, "{q} ending {end}");
+        }
+        // An instant query's inner grid starts later, so its sums may round
+        // differently.
+        for t in 1095..=1135 {
+            let t = t as f64;
+            let (got, want) = (instant_value(&engine, q, t), want(t));
+            assert!(
+                got.zip(want).is_some_and(|(g, w)| (g - w).abs() < 1e-9),
+                "{q} at {t}: {got:?} {want:?}"
+            );
+        }
+    }
+    // Inside the gap the subquery's rate is the selector's.
+    for t in [1101.0, 1104.0, 1110.0, 1129.0] {
+        let sub = instant_value(&engine, "rate(c[1m:5s])", t).unwrap();
+        let sel = instant_value(&engine, "rate(c[1m])", t).unwrap();
+        assert!((sub - sel).abs() < 1e-9, "at {t}: {sub} {sel}");
+    }
+    let at = instant_value(&engine, "rate(c[1m:5s])", 1110.0).unwrap();
+    assert!((at - 1250.0 / 90.0).abs() < 1e-9, "{at}");
+}
+
+/// The value held past the last inner point is over the window ending at
+/// that point, which may start a range and a step before the query's start,
+/// so it reads the inner point at or before that window's start: with the
+/// data ending at 1202 s, `rate(c[1m:7s])` from 1201 s to 1203 s is over
+/// `[1137 s, 1197 s]`, interpolated from 1134 s, (330 + 810)/60 = 19, in an
+/// instant query as in a range starting earlier or at 1201 s. Likewise for
+/// `[1m:25s]` (the window `[1140 s, 1200 s]`, 20) and `[90s:20s]` (`[1110 s,
+/// 1200 s]`, 1500/90).
+#[test]
+fn a_held_rate_of_a_subquery_reads_the_inner_point_before_its_window() {
+    let engine = QueryEngine::new(Arc::new(subquery_end_source(1202)));
+    for (q, ts, want) in [
+        ("rate(c[1m:7s])", 1201..=1203, 19.0),
+        ("increase(c[1m:7s])", 1201..=1203, 1140.0),
+        ("rate(c[1m:25s])", 1210..=1224, 20.0),
+        ("rate(c[90s:20s])", 1210..=1219, 1500.0 / 90.0),
+    ] {
+        let (first, last) = (*ts.start() as f64, *ts.end() as f64);
+        for t in ts {
+            let t = t as f64;
+            let got = instant_value(&engine, q, t).unwrap_or_else(|| panic!("{q} at {t}"));
+            assert!((got - want).abs() < 1e-9, "{q} at {t}: {got}");
+            for start in [1100.0, first, t] {
+                let range = range_values(&engine, q, start, last, 1.0).remove(0);
+                let at = range.iter().find(|p| p.0 == t).map(|p| p.1);
+                assert_eq!(at, Some(got), "{q} over [{start}, {last}] at {t}");
+            }
+        }
+    }
+}
+
+/// `irate` and `deriv` of a subquery, as `rate` and `increase`, give a
+/// point for less than a step past the last inner point and none from
+/// there: with the data ending at 1202 s the last inner point of `[1m:5s]`
+/// is 1200 s, so there are points to 1204 s (`irate` the rate of 30
+/// between 1195 s and 1200 s) and none at 1205 s, 1210 s or 1215 s.
+#[test]
+fn irate_and_deriv_of_a_subquery_stop_a_step_after_the_data() {
+    let engine = QueryEngine::new(Arc::new(subquery_end_source(1202)));
+    // `deriv`'s window `(t − 1m, t]` holds the inner points from 1145 s to
+    // 1200 s at each of those times, so its value is the same.
+    let deriv = instant_value(&engine, "deriv(c[1m:5s])", 1200.0).unwrap();
+    for (q, want) in [("irate(c[1m:5s])", 30.0), ("deriv(c[1m:5s])", deriv)] {
+        for t in 1200..=1204 {
+            let got = instant_value(&engine, q, t as f64);
+            assert!(
+                got.is_some_and(|v| (v - want).abs() < 1e-9),
+                "{q} at {t}: {got:?}"
+            );
+        }
+        for t in [1205.0, 1210.0, 1215.0] {
+            assert_eq!(instant_value(&engine, q, t), None, "{q} at {t}");
+        }
+        let got = range_values(&engine, q, 1190.0, 1230.0, 1.0);
+        assert_eq!(got[0].last().map(|p| p.0), Some(1204.0), "{q}");
+    }
+}
+
+/// A value held past the last inner point is interpolated where the value
+/// at that point is: with `w`'s rows ending at 1162 s, the last inner point
+/// of `rate(w[5s])` on the 5 s grid is 1160 s, and the window `[1100 s,
+/// 1160 s]` of the rate at it holds the interpolated inner point at 1105 s,
+/// so the points held from 1161 s to 1164 s are interpolated.
+#[test]
+fn a_held_rate_of_a_subquery_over_an_interpolated_point_is_interpolated() {
+    let engine = QueryEngine::new(Arc::new(subquery_gap_source_to(1162)));
+    for q in ["rate(rate(w[5s])[1m:5s])", "increase(rate(w[5s])[1m:5s])"] {
+        let QueryResult::Matrix { result, .. } = engine
+            .query_range(q, 1158.0, 1170.0, 1.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+        else {
+            panic!("{q}: not a matrix");
+        };
+        let s = &result[0];
+        let times: Vec<f64> = s.values.iter().map(|p| p.0).collect();
+        assert_eq!(
+            times,
+            (1158..=1164).map(|t| t as f64).collect::<Vec<_>>(),
+            "{q}"
+        );
+        let flags = s.interpolated.clone().unwrap_or_default();
+        assert_eq!(flags, vec![true; 7], "{q}");
+    }
+}
+
+/// With explicit evaluation timestamps, a subquery's `rate` and `increase`
+/// hold the value at the last inner point at the timestamps less than a
+/// step past it, and `irate` and `deriv` stop there too: the data ends at
+/// 1202 s, the last inner point is 1200 s, and of 1195 s, 1202 s, 1204 s,
+/// 1205 s (a step past it) and 1207 s only the first three are points.
+#[test]
+fn a_subquery_past_its_data_at_explicit_timestamps() {
+    let engine = QueryEngine::new(Arc::new(subquery_end_source(1202)));
+    let s = 1_000_000_000u64;
+    let points: Arc<[u64]> = [1195, 1202, 1204, 1205, 1207]
+        .iter()
+        .map(|t| t * s)
+        .collect();
+    let opts = QueryOptions::default().with_eval_timestamps(Some(points));
+    for (q, want) in [
+        (
+            "rate(c[1m:5s])",
+            vec![(1195.0, 1100.0 / 60.0), (1202.0, 20.0), (1204.0, 20.0)],
+        ),
+        (
+            "increase(c[1m:5s])",
+            vec![(1195.0, 1100.0), (1202.0, 1200.0), (1204.0, 1200.0)],
+        ),
+        (
+            "irate(c[1m:5s])",
+            vec![(1195.0, 30.0), (1202.0, 30.0), (1204.0, 30.0)],
+        ),
+    ] {
+        let result = engine
+            .query_range_opts(q, 1190.0, 1210.0, 1.0, &opts)
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        let got = get_matrix_values(&result);
+        assert_eq!(got.len(), 1, "{q}");
+        assert_eq!(got[0].len(), want.len(), "{q}: {got:?}");
+        for ((t, v), (wt, wv)) in got[0].iter().zip(&want) {
+            assert_eq!(t, wt, "{q}: {got:?}");
+            assert!((v - wv).abs() < 1e-9, "{q} at {t}: {v}");
+        }
+    }
 }
 
 /// `offset` and `@` on a counter selector inside a subquery are refused:
