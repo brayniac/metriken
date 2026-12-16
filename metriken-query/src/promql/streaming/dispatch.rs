@@ -2292,19 +2292,26 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 /// A function of a subquery `expr[range:step]`: `expr` evaluated on the
 /// grid at the multiples of `step` from the first after the range's start
 /// less `range` to the last at or before its end (for `rate` and
-/// `increase`, the last at or before the first and the first at or after
-/// the last), then the function applied at each of the query's points to
-/// the inner points as its samples, as Prometheus evaluates one. Without
-/// `step` it is the query's step (for an instant, the source's interval,
-/// at least a second; Prometheus uses its evaluation interval). Inside the
-/// subquery a bare selector of a counter reads its values
-/// ([`build_counter_values`]): held past each sample under a `*_over_time`,
-/// and under the other four with no point past its last sample or in a gap
-/// ([`CounterValues::Unheld`]); with `offset` or `@` it is refused. A
-/// `histogram_quantile`'s
-/// points, one per row, are taken onto the inner grid ([`on_grid`]), read
-/// from a lookback before it; the other histogram functions are refused
-/// inside a subquery.
+/// `increase`, from the last at or before a step before the first to the
+/// first at or after the last), then the function applied at each of the
+/// query's points to the inner points as its samples, as Prometheus
+/// evaluates one. Without `step` it is the query's step (for an instant,
+/// the source's interval, at least a second; Prometheus uses its
+/// evaluation interval). Inside the subquery a bare selector of a counter
+/// reads its values ([`build_counter_values`]): held past each sample
+/// under a `*_over_time`, and under the other four with no point past its
+/// last sample or in a gap ([`CounterValues::Unheld`]); with `offset` or
+/// `@` it is refused. A `histogram_quantile`'s points, one per row, are
+/// taken onto the inner grid ([`on_grid`]), read from a lookback before
+/// it; the other histogram functions are refused inside a subquery.
+///
+/// For the four other functions, each series' first inner point past the
+/// grid's end is found by reading on ([`lookahead`]), as far as the
+/// selector's `rate` reads a series' next sample. Where there is one, a gap
+/// spanning the query's end is not the end of the data: `rate` and
+/// `increase` interpolate across it to that point, as in a longer query.
+/// Where there is none, the data ends, and a function gives a point for
+/// less than a step past the last inner point and none after.
 ///
 /// - A `*_over_time` aggregates the inner points in `(t − range, t]`.
 /// - `rate` and `increase` take the inner points as a counter's samples and
@@ -2313,11 +2320,10 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 ///   reset-adjusted values are interpolated to `t − range` and `t`, with no
 ///   extrapolation; a window starts at the first point after `t − range`
 ///   where there is none a step before it. For less than a step past the
-///   last inner point a point holds the value at that inner point, and from
-///   a step past it there is none, so an instant query at a counter's
-///   newest sample has a value; the inner grid ending at or after the
-///   query's end, a point's value does not depend on where the query ends.
-///   At the
+///   last inner point of data that ends, a point holds the value at that
+///   inner point. So an instant query at a counter's newest sample has a
+///   value when an inner point is within a step before it, and a point's
+///   value does not depend on where the query starts or ends. At the
 ///   multiples of `step`, over a counter with a sample at each, they equal
 ///   the selector's `rate(c[range])`.
 /// - `irate` is the rate between the last two inner points in
@@ -2645,9 +2651,10 @@ fn lookahead(
 /// band, each window starting where [`range_start`] says with a reach of
 /// one step.
 ///
-/// For less than a step past the last inner point, a point holds the value
-/// at the last inner point, the rate over `[last − range, last]`; from a
-/// step past it there is none. The selector's producer's own hold past the
+/// With `hold` (the series' data ends at its last inner point), for less
+/// than a step past the last inner point a point holds the value at it,
+/// the rate over `[last − range, last]`; from a step past it there is none.
+/// Without, the last inner point is past the query's end. The selector's producer's own hold past the
 /// last sample depends on the query's end, so it is not used.
 ///
 /// A point is interpolated where an inner point its value reads is: one in

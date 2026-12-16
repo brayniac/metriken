@@ -57,19 +57,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the later point as the increase, and the values are interpolated to the
   window's edges, with no extrapolation. So at the multiples of 5 s,
   `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`.
-  A reset between two inner points loses the increase before it, and a
-  reset of one series in `sum(c)` reads as a reset of the sum. `irate` is the rate between the
-  last two points in `(t − range, t]`. `deriv` is their least-squares slope,
-  with no reset handling. The points carry no band and no metric name.
+  A reset between two inner points loses the increase before it, and in
+  `sum(c)` a reset of one series, or a series ending, reads as a reset of
+  the sum, as in Prometheus. `irate` is the rate between the last two
+  points in `(t − range, t]`. `deriv` is their least-squares slope, with no
+  reset handling. The points carry no band and no metric name.
   Inside a subquery a bare counter selector now reads the counter's values
   where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
   Under these four functions its inner points stop at the counter's last
   sample and skip gaps in its samples (a `*_over_time` still holds the
-  value), and with `offset` or `@` it is refused. `rate` and `increase` of
-  a subquery hold the value at the last inner point for less than a step
-  past it, so an instant query at the newest sample has a value; up to a
-  step past the end of the data they can therefore give a value where
-  `rate(c[1m])` gives none.
+  value), and with `offset` or `@` it is refused. A gap spanning the
+  query's end is interpolated across as in a longer query: the inner
+  expression is read past the end to the next inner point, as far as the
+  source's last row. Where the data ends, the four give a point for less
+  than a step past the last inner point and none after; `rate` and
+  `increase` hold the value at that point. So an instant query at a
+  counter's newest sample has a value when an inner point is within a step
+  before it, and up to a step past the end of the data `rate(c[1m:5s])`
+  can give a value where `rate(c[1m])` gives none.
 
 ### metriken-query 0.53.2
 

@@ -77,17 +77,25 @@
 //!   `rate(c[r])`, not Prometheus's extrapolation: the points are a
 //!   counter's samples (a decrease is a reset, the later point the
 //!   increase), interpolated to `t − r` and `t`, so the inner grid runs
-//!   from the multiple of `s` at or before the first window's start to the
-//!   one at or after the query's end (a value does not depend on where the
-//!   query ends), and a window starts at its first point when none is
-//!   within `s` before `t − r`. For less than `s` past the last inner
-//!   point a point holds the value at it, so an instant query at a
-//!   counter's newest sample has one, and up to `s` past the end of the
-//!   data there can be a value where `rate(c[r])` has none; from `s` past
-//!   it there is none. At the multiples of `s`, over a counter with a sample at each,
-//!   `rate(c[r:s])` is `rate(c[r])`. A reset between two inner points loses the increase
-//!   before it, and one series' reset in `sum(c)` reads as a reset of the
-//!   sum. `irate` is the rate between the last two inner points in
+//!   from the multiple of `s` a step before the first window's start to
+//!   the one at or after the query's end, and a window starts at its first
+//!   point when none is within `s` before `t − r`. Past the query's end the
+//!   inner expression is read on to each series' next inner point, as far
+//!   as `rate(c[r])` reads a series' next sample (the source's last row),
+//!   so a gap spanning the end is interpolated across as in a longer query
+//!   and a value does not depend on where the query ends. Where a series
+//!   has no later inner point (its data ends), all four give a point for
+//!   less than `s` past its last inner point and none after; `rate` and
+//!   `increase` hold the value at that point, over `[last − r, last]`. So
+//!   an instant query at a counter's newest sample has a value when an
+//!   inner point is within `s` before it (the counter's samples around the
+//!   last multiple of `s` are no further apart than `s` or its interval),
+//!   and up to `s` past the end of the data there can be a value where
+//!   `rate(c[r])` has none. At the multiples of `s`, over a counter with a
+//!   sample at each, `rate(c[r:s])` is `rate(c[r])`. A reset between two
+//!   inner points loses the increase before it, and in `sum(c)` a reset of
+//!   one series, or a series ending, reads as a reset of the sum, as in
+//!   Prometheus. `irate` is the rate between the last two inner points in
 //!   `(t − r, t]`, a decrease a reset; `deriv` their least-squares slope,
 //!   with no reset handling.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
