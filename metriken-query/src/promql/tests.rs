@@ -7037,6 +7037,52 @@ fn a_subquery_past_its_data_at_explicit_timestamps() {
     }
 }
 
+/// A counter read each second at the half second, at 10/s until 1105.5 s
+/// and 30/s after: the inner point at 1110 s has no sample at it, and is
+/// kept because the samples either side of it are a second apart, which a
+/// query ending at 1107 s, whose inner grid ends at 1110 s, reads too
+/// (without the sample after, the right edge would interpolate from 1105 s
+/// to 1115 s across the change). So a range ending there, an instant query
+/// and a longer range agree.
+#[test]
+fn a_subquery_ending_between_two_samples_keeps_its_last_inner_point() {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (0u64..=200).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: secs
+                .iter()
+                .map(|s| (1000 + s) * 1_000_000_000 + 500_000_000)
+                .collect(),
+            values: secs
+                .iter()
+                .map(|&s| {
+                    if s <= 105 {
+                        s * 10
+                    } else {
+                        1050 + (s - 105) * 30
+                    }
+                })
+                .collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for q in ["rate(c[1m:5s])", "increase(c[1m:5s])"] {
+        let full = range_values(&engine, q, 1100.0, 1300.0, 1.0).remove(0);
+        let want: Vec<(f64, f64)> = full.iter().copied().filter(|p| p.0 <= 1107.0).collect();
+        assert_eq!(
+            range_values(&engine, q, 1100.0, 1107.0, 1.0)[0],
+            want,
+            "{q}"
+        );
+        let at = instant_value(&engine, q, 1107.0).unwrap();
+        assert!((at - want.last().unwrap().1).abs() < 1e-9, "{q}: {at}");
+    }
+}
+
 /// `offset` and `@` on a counter selector inside a subquery are refused:
 /// its read does not apply them.
 #[test]
