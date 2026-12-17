@@ -79,15 +79,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
   Under these four functions its inner points stop at the counter's last
   sample and skip gaps in its samples (a `*_over_time` still holds the
-  value), and with `offset` or `@` it is refused. A gap spanning the
-  query's end is interpolated across as in a longer query: the inner
-  expression is read past the end to the next inner point, as far as the
-  source's last row. Where the data ends, the four give a point for less
-  than a step past the last inner point and none after; `rate` and
-  `increase` hold the value at that point. So an instant query at a
-  counter's newest sample has a value when an inner point is within a step
-  before it, and up to a step past the end of the data `rate(c[1m:5s])`
-  can give a value where `rate(c[1m])` gives none.
+  value), and with `offset` or `@` it is refused. A series' data ends at
+  an inner point with no next inner point within the range (rounded up to
+  whole steps) after it: the four give a point for less than a step past
+  it and none after, until the next inner point; `rate` and `increase`
+  hold the value at that point. So across a gap longer than the range,
+  where `rate(c[1m])` interpolates, `rate(c[1m:5s])` has no value. A
+  shorter gap spanning the query's end is interpolated across as in a
+  longer query: the inner expression is read up to the range past the
+  end. An instant query at a counter's newest sample has a value when an
+  inner point is within a step before it, and up to a step past the end of
+  the data `rate(c[1m:5s])` can give a value where `rate(c[1m])` gives
+  none.
 
 ### metriken-query 0.53.2
 

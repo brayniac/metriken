@@ -82,19 +82,23 @@
 //!   increase), interpolated to `t − r` and `t`, so the inner grid runs
 //!   from the multiple of `s` a step before the first window's start to
 //!   the one at or after the query's end, and a window starts at its first
-//!   point when none is within `s` before `t − r`. Past the query's end the
-//!   inner expression is read on to each series' next inner point, as far
-//!   as `rate(c[r])` reads a series' next sample (the source's last row),
-//!   so a gap spanning the end is interpolated across as in a longer query
-//!   and a value does not depend on where the query ends. Where a series
-//!   has no later inner point (its data ends), all four give a point for
-//!   less than `s` past its last inner point and none after; `rate` and
-//!   `increase` hold the value at that point, over `[last − r, last]`. So
-//!   an instant query at a counter's newest sample has a value when an
-//!   inner point is within `s` before it (the counter's samples around the
-//!   last multiple of `s` are no further apart than `s` or its interval),
-//!   and up to `s` past the end of the data there can be a value where
-//!   `rate(c[r])` has none. At the multiples of `s`, over a counter with a
+//!   point when none is within `s` before `t − r`. A series' data ends at an
+//!   inner point with no next inner point within `r` (rounded up to whole
+//!   steps) after it: all four give a point for less than `s` past it and
+//!   none after, until the next inner point, from which the values resume
+//!   as for a series starting there; `rate` and `increase` hold the value
+//!   at that point, over `[last − r, last]`. So across a gap in the inner
+//!   points longer than `r`, unlike `rate(c[r])`, which interpolates across
+//!   any gap, `rate(c[r:s])` has no value. To tell a shorter gap spanning
+//!   the query's end from the end of the data, the inner expression is
+//!   evaluated past the end, over `r` rounded up to whole steps (and the
+//!   lookback before it), so a gap is interpolated across as in a longer
+//!   query and a value does not depend on where the query ends. An
+//!   instant query at a counter's newest sample has a value when an inner
+//!   point is within `s` before it (there is one when the counter's samples
+//!   either side of the last multiple of `s` are no further apart than `s`,
+//!   or its interval when that is longer), and up to `s` past the end of
+//!   the data there can be a value where `rate(c[r])` has none. At the multiples of `s`, over a counter with a
 //!   sample at each, `rate(c[r:s])` is `rate(c[r])`. A reset between two
 //!   inner points loses the increase before it, and in `sum(c)` a reset of
 //!   one series, or a series ending, reads as a reset of the sum, as in

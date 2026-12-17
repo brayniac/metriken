@@ -2305,13 +2305,18 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 /// taken onto the inner grid ([`on_grid`]), read from a lookback before
 /// it; the other histogram functions are refused inside a subquery.
 ///
-/// For the four other functions, each series' first inner point past the
-/// grid's end is found by reading on ([`lookahead`]), as far as the
-/// selector's `rate` reads a series' next sample. Where there is one, a gap
-/// spanning the query's end is not the end of the data: `rate` and
-/// `increase` interpolate across it to that point, as in a longer query.
-/// Where there is none, the data ends, and a function gives a point for
-/// less than a step past the last inner point and none after.
+/// For `rate`, `increase`, `irate` and `deriv`, a series' data ends at an
+/// inner point with no next inner point within the range, rounded up to
+/// whole steps, after it: a function gives a point for less than a step
+/// past it and none after, until the next inner point, from which the
+/// values resume as for a series starting there. So across a gap in the
+/// inner points longer than that, unlike the selector's `rate`, which
+/// interpolates across any gap, there is no value. Each series' first
+/// inner point past the grid's end is looked for over that span past it
+/// ([`lookahead`]), so a shorter gap spanning the query's end is not the
+/// end of the data: `rate` and `increase` interpolate across it to that
+/// point, as in a longer query, and a point's value does not depend on
+/// where the query ends.
 ///
 /// - A `*_over_time` aggregates the inner points in `(t − range, t]`.
 /// - `rate` and `increase` take the inner points as a counter's samples and
@@ -2623,11 +2628,12 @@ type InnerSeries = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
 /// evaluation fails: a later point can only be further on, past the gap a
 /// series' data may have before it ends.
 ///
-/// The evaluation reads, as any evaluation of the inner expression does,
-/// from a lookback before `from` (the range, at least a step and at least
-/// a histogram's row interval), so it reads at most that lookback and
-/// `span_ns` past the query's inner grid, whatever the length of the
-/// recording after it.
+/// Its cost is one evaluation of the inner expression over at most
+/// `span_ns` (less than the range and a step) and, as any evaluation of it,
+/// the lookback before that (the range, at least a step and at least a
+/// histogram's row interval), every series from there, whatever the length
+/// of the recording after it. A subquery nested inside reads on past that
+/// by its own lookahead.
 fn lookahead(
     ctx: &Ctx<'_>,
     series: &[InnerSeries],
