@@ -5602,11 +5602,14 @@ fn an_irate_at_a_step_longer_than_its_range_has_a_point_at_the_start() {
 struct CounterReadStarts {
     inner: Memory,
     starts: std::sync::Mutex<Vec<u64>>,
+    /// The end of each counter read.
+    ends: std::sync::Mutex<Vec<u64>>,
 }
 
 impl DataSource for CounterReadStarts {
     fn counters(&self, n: &str, f: &Labels, a: u64, b: u64) -> Option<crate::types::Counters> {
         self.starts.lock().unwrap().push(a);
+        self.ends.lock().unwrap().push(b);
         self.inner.counters(n, f, a, b)
     }
     fn counter_streams<'s>(
@@ -5617,6 +5620,7 @@ impl DataSource for CounterReadStarts {
         b: u64,
     ) -> Option<Vec<crate::types::CounterStream<'s>>> {
         self.starts.lock().unwrap().push(a);
+        self.ends.lock().unwrap().push(b);
         self.inner.counter_streams(n, f, a, b)
     }
     fn gauges(&self, n: &str, f: &Labels, a: u64, b: u64) -> Option<crate::types::Gauges> {
@@ -5681,6 +5685,7 @@ fn an_irate_reads_back_to_an_evaluation_timestamp_only_when_one_is_in_range() {
     let source = Arc::new(CounterReadStarts {
         inner,
         starts: Default::default(),
+        ends: Default::default(),
     });
     let engine = QueryEngine::new(source.clone());
     let s = 1_000_000_000u64;
@@ -7080,6 +7085,197 @@ fn a_subquery_ending_between_two_samples_keeps_its_last_inner_point() {
         );
         let at = instant_value(&engine, q, 1107.0).unwrap();
         assert!((at - want.last().unwrap().1).abs() < 1e-9, "{q}: {at}");
+    }
+}
+
+/// A counter `c` with series `x="a"`, read every `interval` s from 1000 s
+/// to `a_last` s, and `x="b"` from 1000 s to `b_last` s, each rising 10/s.
+fn two_series_source(interval: u64, a_last: u64, b_last: u64) -> Memory {
+    let mut source = Memory::new(interval * 1000);
+    for (x, last) in [("a", a_last), ("b", b_last)] {
+        let secs: Vec<u64> = (1000..=last).step_by(interval as usize).collect();
+        source.add_counter(
+            "c",
+            Counter {
+                labels: make_labels(&[("x", x)]),
+                timestamps: secs.iter().map(|s| s * 1_000_000_000).collect(),
+                values: secs.iter().map(|s| (s - 1000) * 10).collect(),
+                windows: None,
+            },
+        );
+    }
+    source
+}
+
+/// Each series of `q` over the range, by its `x` label.
+fn range_by_x(
+    engine: &QueryEngine,
+    q: &str,
+    start: f64,
+    end: f64,
+    step: f64,
+) -> std::collections::BTreeMap<String, Vec<(f64, f64)>> {
+    let QueryResult::Matrix { result, .. } = engine
+        .query_range(q, start, end, step)
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+    else {
+        panic!("{q}: not a matrix");
+    };
+    result
+        .into_iter()
+        .map(|s| (s.metric.get("x").cloned().unwrap_or_default(), s.values))
+        .collect()
+}
+
+/// With one series ending inside the query (`x="a"`, its last inner point
+/// at 1150 s) and one going on past it (`x="b"`), each series' first inner
+/// point past the query's end is its own: `a` has none, so `rate`, `irate`
+/// and `deriv` of it stop a step after 1150 s, at 1154 s, while `b`'s
+/// points go on to the query's end at 1200 s, its right edge reading its
+/// inner point at 1205 s.
+#[test]
+fn a_subquery_reads_each_series_own_next_inner_point() {
+    let engine = QueryEngine::new(Arc::new(two_series_source(1, 1152, 1300)));
+    for q in [
+        "rate(c[1m:5s])",
+        "increase(c[1m:5s])",
+        "irate(c[1m:5s])",
+        "deriv(c[1m:5s])",
+    ] {
+        let got = range_by_x(&engine, q, 1100.0, 1200.0, 1.0);
+        assert_eq!(got.len(), 2, "{q}");
+        assert_eq!(got["a"].last().map(|p| p.0), Some(1154.0), "{q}");
+        assert_eq!(got["b"].len(), 101, "{q}");
+        assert_eq!(got["b"].last().map(|p| p.0), Some(1200.0), "{q}");
+    }
+}
+
+/// A source whose series `a` ends at 1150 s while `b` runs on for four
+/// days, read every 10 s: the first inner point after the query's end is
+/// looked for no further than the subquery's range, so a nested subquery
+/// or one of a `*_over_time` under it evaluates as at the end of the data
+/// rather than over the days after it, where it would be refused for
+/// evaluating more than 100 000 inner points.
+#[test]
+fn a_nested_subquery_past_a_series_end_is_evaluated() {
+    let engine = QueryEngine::new(Arc::new(two_series_source(10, 1150, 1000 + 4 * 86_400)));
+    for q in [
+        "rate(rate(c[1m:1s])[1m:10s])",
+        "rate(max_over_time(c[1m:1s])[1m:10s])",
+    ] {
+        engine
+            .query(q, Some(1200.0))
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        engine
+            .query_range(q, 1100.0, 1200.0, 10.0)
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+    }
+}
+
+/// The read past the query's end for a subquery's next inner points does
+/// not grow with the recording after it: over a counter read for four days,
+/// `rate(c[1m:10s])` at 1200 s, with one series ending at 1150 s, reads no
+/// further than the range and a step past its inner grid's end (1200 s),
+/// with the lookback of the counter's interval and a step that an unheld
+/// counter's read reaches past its end.
+#[test]
+fn a_subquery_reads_no_further_than_its_range_past_the_query() {
+    let source = Arc::new(CounterReadStarts {
+        inner: two_series_source(10, 1150, 1000 + 4 * 86_400),
+        starts: Default::default(),
+        ends: Default::default(),
+    });
+    let engine = QueryEngine::new(source.clone());
+    for q in [
+        "rate(c[1m:10s])",
+        "irate(c[1m:10s])",
+        "rate(rate(c[1m:10s])[1m:10s])",
+    ] {
+        source.ends.lock().unwrap().clear();
+        engine
+            .query(q, Some(1200.0))
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        let furthest = source.ends.lock().unwrap().iter().copied().max().unwrap();
+        // Nested, the outer lookahead's inner grid ends 70 s on, and its
+        // inner subquery's own lookahead 70 s past that.
+        let bound = if q.starts_with("rate(rate") {
+            1360
+        } else {
+            1290
+        };
+        assert!(furthest <= bound * 1_000_000_000, "{q}: read to {furthest}");
+    }
+}
+
+/// A gap in a counter's rows longer than the range (`[1m:5s]` over rows
+/// missing from 1100 s to 1190 s, a 90 s gap) is the end of its data, as
+/// wherever the query ends: before it, the four functions give a point for
+/// less than a step past the last inner point (1100 s) and `rate` and
+/// `increase` hold the value there; from 1105 s to the inner point after it
+/// there is none; after it, the values resume from that point. A range over
+/// the whole span, ranges ending before, in and after the gap and instant
+/// queries agree.
+#[test]
+fn a_gap_longer_than_a_subquerys_range_ends_the_data() {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (0u64..=400).filter(|s| *s <= 100 || *s >= 190).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: secs.iter().map(|s| (1000 + s) * 1_000_000_000).collect(),
+            values: secs.iter().map(|s| s * 10).collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for q in [
+        "rate(c[1m:5s])",
+        "increase(c[1m:5s])",
+        "irate(c[1m:5s])",
+        "deriv(c[1m:5s])",
+    ] {
+        let full = range_values(&engine, q, 1050.0, 1300.0, 1.0).remove(0);
+        // The first point after the gap is where a window holds two inner
+        // points: from 1191 s for `rate` and `increase`, whose right edge
+        // interpolates to 1195 s, and from 1195 s for `irate` and `deriv`.
+        let resume = if q.starts_with("irate") || q.starts_with("deriv") {
+            1195
+        } else {
+            1191
+        };
+        let times: Vec<u64> = full.iter().map(|p| p.0 as u64).collect();
+        let want_times: Vec<u64> = (1050..=1104).chain(resume..=1300).collect();
+        assert_eq!(times, want_times, "{q}");
+        let want = |t: f64| full.iter().find(|p| p.0 == t).map(|p| p.1);
+        if q.starts_with("rate") || q.starts_with("increase") {
+            for t in 1101..=1104 {
+                assert_eq!(want(t as f64), want(1100.0), "{q} at {t}");
+            }
+        }
+        for end in [
+            1102.0, 1104.0, 1105.0, 1130.0, 1189.0, 1190.0, 1193.0, 1250.0,
+        ] {
+            let got = range_values(&engine, q, 1050.0, end, 1.0);
+            let want: Vec<(f64, f64)> = full.iter().copied().filter(|p| p.0 <= end).collect();
+            assert_eq!(
+                got.into_iter().next().unwrap_or_default(),
+                want,
+                "{q} ending {end}"
+            );
+        }
+        for t in (1095..=1200).chain([1250]) {
+            let t = t as f64;
+            let (got, want) = (instant_value(&engine, q, t), want(t));
+            assert_eq!(
+                got.is_some(),
+                want.is_some(),
+                "{q} at {t}: {got:?} {want:?}"
+            );
+            if let (Some(g), Some(w)) = (got, want) {
+                assert!((g - w).abs() < 1e-9, "{q} at {t}: {g} {w}");
+            }
+        }
     }
 }
 
