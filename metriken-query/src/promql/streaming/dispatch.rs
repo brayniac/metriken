@@ -2482,16 +2482,17 @@ where
         Ok(points)
     };
     let series = evaluate(inner_start, inner_end)?;
+    // The longest gap between two inner points of a series that is not the
+    // end of its data: the range, rounded up to whole steps. A series whose
+    // next inner point is further on ends at the point before it.
+    let gap_ns = range_ns.max(1).div_ceil(step_ns).saturating_mul(step_ns);
     // For the four functions that take the inner points as samples, each
-    // series' first inner point after the grid's end, which tells a gap
-    // spanning the query's end from the end of the data: `rate` and
-    // `increase` interpolate a window's right edge across the gap to it, as
-    // a longer query does, and only a series with none stops a step after
-    // its last inner point.
+    // series' first inner point after the grid's end, within `gap_ns` of
+    // it, which tells a gap spanning the query's end from the end of the
+    // data: `rate` and `increase` interpolate a window's right edge across
+    // the gap to it, as a longer query does.
     let next = if agg.is_none() && !series.is_empty() {
-        lookahead(ctx, &series, inner_end, step_ns, |from, to| {
-            evaluate(from, to)
-        })?
+        lookahead(ctx, &series, inner_end, step_ns, gap_ns, evaluate)
     } else {
         vec![None; series.len()]
     };
@@ -2501,75 +2502,101 @@ where
     let out: SeriesSet<'a> = series
         .into_iter()
         .zip(next)
-        .map(
-            |((labels, mut timestamps, mut values, mut interpolated), next)| {
-                // Where the data ends (no inner point within the lookahead), a
-                // point is given for less than a step past the last inner point.
-                let stop = match (next, timestamps.last()) {
-                    (None, Some(last)) => last.saturating_add(step_ns),
-                    _ => u64::MAX,
-                };
-                let producer: Box<dyn Iterator<Item = Point> + 'a> = match (agg, call.func.name) {
-                    (Some(agg), _) => Box::new(ctx.place(GaugeOverTime::new(
-                        timestamps,
-                        values,
-                        interpolated,
-                        ctx.start_ns,
-                        ctx.end_ns,
-                        ctx.step_ns,
-                        open_range,
-                        false,
-                        agg,
-                    ))),
-                    (None, "irate") => Box::new(ctx.place(ValuesIrate::new(
-                        timestamps,
-                        values,
-                        interpolated,
-                        ctx.start_ns,
-                        ctx.end_ns,
-                        ctx.step_ns,
-                        open_range,
-                    ))),
-                    (None, "deriv") => Box::new(
-                        ctx.place(
-                            GaugeDeriv::new(
+        .map(|((labels, timestamps, values, interpolated), next)| {
+            // A next inner point further than `gap_ns` past the last is
+            // after the end of the data.
+            let next = next.filter(|n| {
+                timestamps
+                    .last()
+                    .is_none_or(|last| n.0.saturating_sub(*last) <= gap_ns)
+            });
+            let producer: Box<dyn Iterator<Item = Point> + 'a> = match (agg, call.func.name) {
+                (Some(agg), _) => Box::new(ctx.place(GaugeOverTime::new(
+                    timestamps,
+                    values,
+                    interpolated,
+                    ctx.start_ns,
+                    ctx.end_ns,
+                    ctx.step_ns,
+                    open_range,
+                    false,
+                    agg,
+                ))),
+                (None, "irate" | "deriv") => {
+                    // The stretches with no point: from a step past each
+                    // inner point that ends its data to the next inner point.
+                    let dead = dead_stretches(&timestamps, next.is_some(), step_ns, gap_ns);
+                    let producer: Box<dyn Iterator<Item = Point> + 'a> =
+                        if call.func.name == "irate" {
+                            Box::new(ctx.place(ValuesIrate::new(
                                 timestamps,
                                 values,
+                                interpolated,
                                 ctx.start_ns,
                                 ctx.end_ns,
                                 ctx.step_ns,
                                 open_range,
-                                false,
+                            )))
+                        } else {
+                            Box::new(
+                                ctx.place(
+                                    GaugeDeriv::new(
+                                        timestamps,
+                                        values,
+                                        ctx.start_ns,
+                                        ctx.end_ns,
+                                        ctx.step_ns,
+                                        open_range,
+                                        false,
+                                    )
+                                    .with_interpolated(interpolated),
+                                ),
                             )
-                            .with_interpolated(interpolated),
-                        ),
-                    ),
-                    // `rate` and `increase`, whose right edge interpolates to the
-                    // next inner point.
-                    (None, name) => {
-                        if let Some((t, v, f)) = next {
-                            timestamps.push(t);
-                            values.push(v);
-                            interpolated.push(f);
+                        };
+                    Box::new(producer.filter(move |p| !in_stretches(&dead, p.t)))
+                }
+                // `rate` and `increase`: each run of inner points between
+                // two ends of the data is a counter of its own, which holds
+                // its last value for a step; the last run's right edge
+                // interpolates to the next inner point.
+                (None, name) => {
+                    let increase = name == "increase";
+                    let runs = runs(&timestamps, gap_ns);
+                    let count = runs.len();
+                    let mut out: Vec<Box<dyn Iterator<Item = Point> + 'a>> = Vec::new();
+                    for (k, (i, j)) in runs.into_iter().enumerate() {
+                        let mut ts = timestamps[i..j].to_vec();
+                        let mut vs = values[i..j].to_vec();
+                        let mut fs = interpolated[i..j].to_vec();
+                        let is_last = k + 1 == count;
+                        let hold = !is_last || next.is_none();
+                        if let (true, Some((t, v, f))) = (is_last, next) {
+                            ts.push(t);
+                            vs.push(v);
+                            fs.push(f);
                         }
-                        Box::new(subquery_rate(
+                        // A run after the first starts at its first point.
+                        let from = if k == 0 { 0 } else { timestamps[i] };
+                        let to = if hold {
+                            timestamps[j - 1].saturating_add(step_ns - 1)
+                        } else {
+                            u64::MAX
+                        };
+                        out.push(Box::new(subquery_rate(
                             ctx,
-                            (timestamps, values, interpolated),
+                            (ts, vs, fs),
+                            (from, to),
                             range_ns,
                             step_ns,
-                            name == "increase",
-                            next.is_none(),
-                        ))
+                            increase,
+                            hold,
+                        )));
                     }
-                };
-                let producer: Box<dyn Iterator<Item = Point> + 'a> = if agg.is_some() {
-                    producer
-                } else {
-                    Box::new(producer.filter(move |p| p.t < stop))
-                };
-                LabeledSeries::new(labels, producer)
-            },
-        )
+                    Box::new(out.into_iter().flatten())
+                }
+            };
+            LabeledSeries::new(labels, producer)
+        })
         .collect();
     // A function of a subquery has no metric name; the plain functions
     // keep theirs, as `rate` does here.
@@ -2587,56 +2614,100 @@ type InnerPoint = (u64, f64, bool);
 /// values and interpolated flags.
 type InnerSeries = (crate::labels::Labels, Vec<u64>, Vec<f64>, Vec<bool>);
 
-/// Each of `series`' first inner point after `after_ns`, found by
+/// Each of `series`' first inner point after `after_ns` and within
+/// `span_ns` of the last multiple of `step_ns` at or before it, found by
 /// evaluating the inner expression (`evaluate(from, to)`, its points from
-/// `from` to `to`) past it, as far as the selector's `rate` reads a
-/// series' first sample after a range's end ([`next_samples`]): the
-/// source's last row, or the end of the span its next samples are read
-/// within, whichever is first ([`next_bounds`]). The read is in windows of
-/// 16, 32, 64, ... steps, each starting after the last, until every series
-/// has a point or a window reaches that bound; the inner expression is
-/// evaluated afresh in each window, so it costs no more than twice the
-/// stretch read. A series with no point by then has `None`: its data ends.
+/// `from` to `to`) once over that span, as far as the selector's `rate`
+/// reads a series' next sample ([`next_bounds`]), and matched to `series`
+/// by labels. A series with none has `None`, as has every series when the
+/// evaluation fails: a later point can only be further on, past the gap a
+/// series' data may have before it ends.
+///
+/// The evaluation reads, as any evaluation of the inner expression does,
+/// from a lookback before `from` (the range, at least a step and at least
+/// a histogram's row interval), so it reads at most that lookback and
+/// `span_ns` past the query's inner grid, whatever the length of the
+/// recording after it.
 fn lookahead(
     ctx: &Ctx<'_>,
     series: &[InnerSeries],
     after_ns: u64,
     step_ns: u64,
-    mut evaluate: impl FnMut(u64, u64) -> Result<Vec<InnerSeries>, QueryError>,
-) -> Result<Vec<Option<InnerPoint>>, QueryError> {
+    span_ns: u64,
+    evaluate: impl FnOnce(u64, u64) -> Result<Vec<InnerSeries>, QueryError>,
+) -> Vec<Option<InnerPoint>> {
     let mut found: Vec<Option<InnerPoint>> = vec![None; series.len()];
     let (source, span) = ctx.next_from();
     let Some((_, until)) = next_bounds(source, span, after_ns) else {
-        return Ok(found);
+        return found;
     };
-    // Each window from a multiple of the step, on the inner grid.
-    let next_step = |t: u64| (t / step_ns).saturating_add(1).saturating_mul(step_ns);
-    let mut from = next_step(after_ns);
-    let mut width = step_ns.saturating_mul(16);
-    while from <= until && found.iter().any(Option::is_none) {
-        let to = from
-            .saturating_add(width.saturating_sub(step_ns))
-            .min(until);
-        let mut ahead: std::collections::HashMap<_, _> = evaluate(from, to)?
-            .into_iter()
-            .filter_map(|(labels, ts, vs, fs)| {
-                Some((labels, (*ts.first()?, *vs.first()?, *fs.first()?)))
-            })
-            .collect();
-        for (slot, (labels, ..)) in found.iter_mut().zip(series) {
-            if slot.is_none() {
-                *slot = ahead.remove(labels);
-            }
-        }
-        if to >= until {
-            break;
-        }
-        from = next_step(to);
-        width = width
-            .saturating_mul(2)
-            .min(step_ns.saturating_mul(MAX_SUBQUERY_POINTS));
+    let (from, to) = lookahead_window(after_ns, step_ns, span_ns, until);
+    if from > to {
+        return found;
     }
-    Ok(found)
+    let Ok(ahead) = evaluate(from, to) else {
+        return found;
+    };
+    let mut ahead: std::collections::HashMap<_, _> = ahead
+        .into_iter()
+        .filter_map(|(labels, ts, vs, fs)| {
+            Some((labels, (*ts.first()?, *vs.first()?, *fs.first()?)))
+        })
+        .collect();
+    for (slot, (labels, ..)) in found.iter_mut().zip(series) {
+        *slot = ahead.remove(labels);
+    }
+    found
+}
+
+/// The inner points [`lookahead`] evaluates, from the first multiple of
+/// `step_ns` after `after_ns` to `span_ns` past the last at or before it,
+/// or to `until`, the last row it may read, if that is earlier.
+fn lookahead_window(after_ns: u64, step_ns: u64, span_ns: u64, until: u64) -> (u64, u64) {
+    let last_step = after_ns / step_ns * step_ns;
+    let from = last_step.saturating_add(step_ns);
+    let to = last_step.saturating_add(span_ns).min(until);
+    (from, to)
+}
+
+/// The runs of `timestamps` (start and end indices, the end exclusive)
+/// between gaps longer than `gap_ns`, each the data of a counter that ends
+/// at its last point.
+fn runs(timestamps: &[u64], gap_ns: u64) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..timestamps.len() {
+        if timestamps[i] - timestamps[i - 1] > gap_ns {
+            out.push((start, i));
+            start = i;
+        }
+    }
+    if start < timestamps.len() {
+        out.push((start, timestamps.len()));
+    }
+    out
+}
+
+/// The stretches of time (from, to, both included) where a function of a
+/// subquery gives no point: from a step past each inner point that ends
+/// its series' data (one followed by a gap longer than `gap_ns`, or the
+/// last, unless `next` says the data goes on) to before the next.
+fn dead_stretches(timestamps: &[u64], next: bool, step_ns: u64, gap_ns: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = timestamps
+        .windows(2)
+        .filter(|w| w[1] - w[0] > gap_ns)
+        .map(|w| (w[0].saturating_add(step_ns), w[1] - 1))
+        .collect();
+    if let (false, Some(last)) = (next, timestamps.last()) {
+        out.push((last.saturating_add(step_ns), u64::MAX));
+    }
+    out
+}
+
+/// Whether `t` is in one of `stretches`, which are in order.
+fn in_stretches(stretches: &[(u64, u64)], t: u64) -> bool {
+    let k = stretches.partition_point(|s| s.1 < t);
+    stretches.get(k).is_some_and(|s| s.0 <= t)
 }
 
 /// `rate` (or `increase`) of a subquery's inner points of one series
@@ -2646,11 +2717,15 @@ fn lookahead(
 /// band, each window starting where [`range_start`] says with a reach of
 /// one step.
 ///
+/// Only the query's points from `from` to `to` (both included) are given.
+///
 /// With `hold` (the series' data ends at its last inner point), for less
 /// than a step past the last inner point a point holds the value at it,
 /// the rate over `[last − range, last]`; from a step past it there is none.
-/// Without, the last inner point is past the query's end. The selector's producer's own hold past the
-/// last sample depends on the query's end, so it is not used.
+/// Without `hold`, the last point is the series' first inner point past the
+/// grid's end; the right edge reads it and no query point is after it. This
+/// only skips computing the held value. The selector's producer's own hold
+/// past the last sample depends on the query's end, so it is not used.
 ///
 /// A point is interpolated where an inner point its value reads is: one in
 /// `[t − range, t]`, the last before `t − range` when it is within a step
@@ -2662,6 +2737,7 @@ fn lookahead(
 fn subquery_rate<'a>(
     ctx: &Ctx<'a>,
     (timestamps, values, interpolated): (Vec<u64>, Vec<f64>, Vec<bool>),
+    (from, to): (u64, u64),
     range_ns: u64,
     step_ns: u64,
     increase: bool,
@@ -2722,7 +2798,22 @@ fn subquery_rate<'a>(
         });
     let hold_end = last.saturating_add(step_ns);
     let in_hold = move |t: u64| t > last && t < hold_end;
-    let (start_ns, end_ns, query_step) = (ctx.start_ns, ctx.end_ns, ctx.step_ns);
+    let query_step = ctx.step_ns;
+    // The query's grid points from `from` to `to`, so a run of inner points
+    // is not evaluated over the whole query; explicit timestamps are
+    // filtered below.
+    let (start_ns, end_ns) = match (&ctx.eval_timestamps, query_step) {
+        (None, step) if step > 0 && from > ctx.start_ns => {
+            let k = (from - ctx.start_ns).div_ceil(step);
+            let start = ctx
+                .start_ns
+                .saturating_add(k.saturating_mul(step))
+                .min(ctx.end_ns);
+            (start, ctx.end_ns.min(to).max(start))
+        }
+        (None, _) => (ctx.start_ns, ctx.end_ns.min(to).max(ctx.start_ns)),
+        (Some(_), _) => (ctx.start_ns, ctx.end_ns),
+    };
     // The query's points in the hold, in the order the producer gives them.
     let hold_points: Vec<u64> = match (&held, &ctx.eval_timestamps) {
         (None, _) => Vec::new(),
@@ -2767,6 +2858,7 @@ fn subquery_rate<'a>(
             p
         })
         .chain(held)
+        .filter(move |p| p.t >= from && p.t <= to)
 }
 
 /// `rows` (time, value), one per histogram row, taken onto the multiples of
