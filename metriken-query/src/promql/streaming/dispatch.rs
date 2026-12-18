@@ -2879,10 +2879,13 @@ fn in_stretches(stretches: &[(u64, u64)], t: u64) -> bool {
 ///
 /// Only the query's points from `from` to `to` (both included) are given.
 ///
-/// With `hold` (the series' data ends at its last inner point), for less
-/// than a step past the last inner point a point holds the value at it,
-/// the rate over `[last − range, last]`; from a step past it there is none.
-/// Without `hold`, the last point is the series' first inner point past the
+/// With `hold_end` (the series' data ends at its last inner point, or a
+/// producer restart follows it), a point after the last inner point and
+/// before `hold_end` holds the value at it, the rate over
+/// `[last − range, last]`; from `hold_end` there is none. That is a step
+/// past the last inner point at the end of the data, and where the part
+/// after a restart takes over ([`epoch_switch`]) at a restart.
+/// Without `hold_end`, the last point is the series' first inner point past the
 /// grid's end; the right edge reads it and no query point is after it. This
 /// only skips computing the held value. The selector's producer's own hold
 /// past the last sample depends on the query's end, so it is not used.
@@ -2946,12 +2949,11 @@ fn subquery_rate<'a>(
     };
     // The value at the last inner point, held until `hold_end`.
     let held = hold_end
-        .map(|_| {
+        .and_then(|_| {
             producer(timestamps.clone(), values.clone(), last, last, 1)
                 .at_points(std::sync::Arc::from([last]))
                 .next()
         })
-        .flatten()
         .map(|mut p| {
             p.interpolated |= reads_flagged(last);
             p

@@ -72,9 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`.
   A reset between two inner points loses the increase before it, and in
   `sum(c)` a reset of one series, or a series ending, reads as a reset of
-  the sum, as in Prometheus. `irate` is the rate between the last two
-  points in `(t − range, t]`. `deriv` is their least-squares slope, with no
-  reset handling. The points carry no band and no metric name.
+  the sum, as in Prometheus. A producer restart is not a reset: `rate`,
+  `increase` and `irate` read the inner points on either side of it
+  apart, as `rate(c[range])` reads each producer epoch, so the restart
+  adds no increase and `rate(c[1m:5s])` stays `rate(c[1m])` across it.
+  `irate` is the rate between the last two points in `(t − range, t]`.
+  `deriv` is the least-squares slope of the inner points in
+  `(t − range, t]`, with no reset handling. The points carry no band and
+  no metric name.
   Inside a subquery a bare counter selector now reads the counter's values
   where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
   Under these four functions its inner points stop at the counter's last

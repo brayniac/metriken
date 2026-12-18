@@ -98,13 +98,22 @@
 //!   point is within `s` before it (there is one when the counter's samples
 //!   either side of the last multiple of `s` are no further apart than `s`,
 //!   or its interval when that is longer), and up to `s` past the end of
-//!   the data there can be a value where `rate(c[r])` has none. At the multiples of `s`, over a counter with a
-//!   sample at each, `rate(c[r:s])` is `rate(c[r])`. A reset between two
-//!   inner points loses the increase before it, and in `sum(c)` a reset of
-//!   one series, or a series ending, reads as a reset of the sum, as in
-//!   Prometheus. `irate` is the rate between the last two inner points in
-//!   `(t − r, t]`, a decrease a reset; `deriv` their least-squares slope,
-//!   with no reset handling.
+//!   the data there can be a value where `rate(c[r])` has none. At the
+//!   multiples of `s`, over a counter with a sample at each,
+//!   `rate(c[r:s])` is `rate(c[r])`. A reset between two inner points loses
+//!   the increase before it, and in `sum(c)` a reset of one series, or a
+//!   series ending, reads as a reset of the sum, as in Prometheus. A
+//!   producer restart (the start of a source's producer epoch after its
+//!   first, for a counter the inner expression reads) is not a reset:
+//!   `rate`, `increase` and `irate` read the inner points on either side of
+//!   it apart, as `rate(c[r])` reads each epoch, the part before it
+//!   answering until the part after has two points, and after it
+//!   `increase` is the rate times `r`; so the restart adds no increase and
+//!   `rate(c[r:s])` stays `rate(c[r])` across it. The restarts are the
+//!   query's, so a series of another source is read apart at them too.
+//!   `irate` is the rate between the last two inner points in `(t − r, t]`,
+//!   a decrease a reset. `deriv` is the least-squares slope of the inner
+//!   points in `(t − r, t]`, with no reset handling, across a restart too.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
 //!   `histogram_quantiles([..], h)`, `histogram_count(h)`, `histogram_sum(h)`,
 //!   `histogram_mean(h)`, `histogram_irate(h)`, and `histogram_heatmap(h)`,

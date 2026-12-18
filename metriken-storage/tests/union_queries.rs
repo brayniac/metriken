@@ -870,7 +870,7 @@ fn a_restart_inside_a_subquery_adds_no_increase() {
         }
         let mut compared = 0;
         for &(t, want) in &selector.points {
-            if (ns(t) - BASE) % (5 * S) != 0 {
+            if !(ns(t) - BASE).is_multiple_of(5 * S) {
                 continue;
             }
             let got = s.points.iter().find(|p| p.0 == t).map(|p| p.1);
