@@ -4,7 +4,10 @@
 //! ([`Layer::key`]): a list of entries, appended to and never rewritten. A
 //! layer's own fold is not stored with it; a reader rebuilds it from the
 //! entries. The source's `labels`, and the metadata keys the layers set, are
-//! the layers merged in [`Layer::ORDER`], the last winning.
+//! the layers merged in [`Layer::ORDER`], the last winning. An entry's value
+//! of at least [`REF_MIN_BYTES`] that is also the merged value of its key is
+//! stored once, in the merged key, the entry holding a reference to it
+//! ([`REFS_FIELD`]); a reader gives the entry its value back.
 //! [`append`] writes them and keeps the layers and the merged result in
 //! agreement. A label or layered metadata key changed by a write
 //! that did not go through [`append`] (dendro's `update_source_labels` or
@@ -21,7 +24,7 @@
 //! source's current ones, `events` and earlier metadata patches included, or
 //! the write erases them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use metriken_model::identity::ProducerIdentity;
@@ -84,6 +87,17 @@ pub fn identity_keys(
 /// recorder layer's entries replace. An entry may not set them.
 const PRODUCER_EPOCH: &str = "producer_epoch";
 const PRODUCER_EPOCHS: &str = "producer_epochs";
+
+/// The entry field holding the metadata keys whose value the entry stores as
+/// a reference to the source's merged key ([`append`] writes them): a JSON
+/// object from key to [`value_digest`] of the value. A writer older than this
+/// field keeps it as an unknown field, and its fold does not see the keys.
+pub const REFS_FIELD: &str = "metadata_refs";
+
+/// The smallest value [`append`] stores as a reference to the merged key
+/// rather than in the entry. A smaller value is stored whole, so a writer
+/// that does not read references folds it.
+pub const REF_MIN_BYTES: usize = 4096;
 
 /// Metadata keys dendro maintains for a source. They are not layered: a
 /// derivation leaves them where they are, and an entry may not set or unset
@@ -583,10 +597,124 @@ fn read_layer(
         key: layer.key().to_string(),
         message: e.to_string(),
     })?;
+    resolve_refs(&mut doc, metadata);
     // The stored document has no cache (an older writer's may have a stale
     // one); the entries are what it records.
     refresh_cache(&mut doc, layer);
     Ok(Some(doc))
+}
+
+/// The digest a reference ([`REFS_FIELD`]) records of the value it stands
+/// for: XXH3-128 of its bytes, as `xxh3-128:<32 hex digits>`.
+pub fn value_digest(value: &str) -> String {
+    let hash = twox_hash::XxHash3_128::oneshot(value.as_bytes());
+    format!("xxh3-128:{hash:032x}")
+}
+
+/// Give each entry of `doc` the values its references ([`REFS_FIELD`]) stand
+/// for: the source's `metadata` value of the key, when its digest is the one
+/// recorded. A reference whose key is absent or holds another value (changed
+/// by a write that did not go through [`append`], or by a writer that does not
+/// read references) is left in `extra` unresolved, and the entry folds as not
+/// setting the key.
+fn resolve_refs(doc: &mut LayerDoc, metadata: &BTreeMap<String, String>) {
+    for entry in &mut doc.entries {
+        let Some(serde_json::Value::Object(refs)) = entry.extra.get_mut(REFS_FIELD) else {
+            continue;
+        };
+        refs.retain(|key, digest| {
+            let value = metadata.get(key).filter(|v| {
+                digest.as_str() == Some(value_digest(v).as_str())
+                    && !entry.metadata.contains_key(key)
+            });
+            match value {
+                Some(value) => {
+                    entry.metadata.insert(key.clone(), value.clone());
+                    false
+                }
+                None => true,
+            }
+        });
+        if refs.is_empty() {
+            entry.extra.remove(REFS_FIELD);
+        }
+    }
+}
+
+/// The keys of references ([`REFS_FIELD`]) in `layers` that did not resolve.
+fn unresolved_refs(layers: &Layers) -> BTreeSet<String> {
+    Layer::ORDER
+        .iter()
+        .flat_map(|l| &layers.get(*l).entries)
+        .filter_map(|e| match e.extra.get(REFS_FIELD) {
+            Some(serde_json::Value::Object(refs)) => Some(refs.keys().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The keys of the references ([`REFS_FIELD`]) stored in `metadata`'s layer
+/// documents, resolved or not. A document that does not parse has none.
+fn stored_refs(metadata: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for layer in Layer::ORDER {
+        let Some(Ok(doc)) = metadata
+            .get(layer.key())
+            .map(|raw| serde_json::from_str::<serde_json::Value>(raw))
+        else {
+            continue;
+        };
+        let entries = doc.get("entries").and_then(|e| e.as_array());
+        for entry in entries.into_iter().flatten() {
+            if let Some(serde_json::Value::Object(refs)) = entry.get(REFS_FIELD) {
+                keys.extend(refs.keys().cloned());
+            }
+        }
+    }
+    keys
+}
+
+/// Whether [`encode`] may store `key`'s value `value` as a reference. Not
+/// [`PRODUCER_NAME`], since a writer that does not read references derives
+/// [`PRODUCER_LABEL`] from it, and not a [`UNION_KEYS`] key: such a writer
+/// would merge a later entry's value of it without the referenced one, and
+/// write that over the merged key, losing the referenced value.
+fn referable(key: &str, value: &str) -> bool {
+    value.len() >= REF_MIN_BYTES && key != PRODUCER_NAME && !UNION_KEYS.contains(&key)
+}
+
+/// `doc` as stored, given the source's merged metadata `merged`: an entry's
+/// value of at least [`REF_MIN_BYTES`] that is the merged value of its key is
+/// stored as a reference ([`REFS_FIELD`]) rather than in the entry, so the
+/// source holds it once. [`PRODUCER_NAME`] and the [`UNION_KEYS`] are always
+/// stored whole ([`referable`]).
+fn encode(doc: &LayerDoc, merged: &BTreeMap<String, String>) -> String {
+    let mut doc = doc.clone();
+    for entry in &mut doc.entries {
+        let referenced: Vec<String> = entry
+            .metadata
+            .iter()
+            .filter(|(k, v)| referable(k, v) && merged.get(*k) == Some(*v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if referenced.is_empty() {
+            continue;
+        }
+        let refs = entry
+            .extra
+            .entry(REFS_FIELD)
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        let serde_json::Value::Object(refs) = refs else {
+            // An unknown form this build cannot add to: keep the values.
+            continue;
+        };
+        for key in referenced {
+            let value = entry.metadata.remove(&key).expect("a key just listed");
+            refs.insert(key, value_digest(&value).into());
+        }
+    }
+    serde_json::to_string(&doc).expect("a layer document always serializes")
 }
 
 /// The recorder layer alone, for a reader that needs only it, so a damaged
@@ -666,14 +794,17 @@ fn refresh_cache(doc: &mut LayerDoc, layer: Layer) {
 /// A user entry for what changed in `labels` and `metadata` since the layers'
 /// merged result `before` (with the user layer's removals) was written: labels
 /// added, changed or removed, and layered metadata keys changed, added back or
-/// removed. An empty value and an absent key are the same. A `__producer__`
-/// label the source lacks is not a removal (the layers derive it; a user entry
+/// removed. A key in `unresolved` (named by a reference whose value was
+/// changed outside `append`, so no entry's value of it is known) is layered
+/// too, and the source's value of it is a change. An empty value and an
+/// absent key are the same. A `__producer__` label the source lacks is not a removal (the layers derive it; a user entry
 /// setting it to `""` removes it). A removed key is set to `""`, which removes
 /// it from the merged result whichever layer sets it. A label under
 /// [`RESERVED_PREFIX`] is not taken, so `append`, which writes the merged
 /// labels whole, drops it. `None` when nothing changed.
 fn drift(
     before: &Folded,
+    unresolved: &BTreeSet<String>,
     labels: &BTreeMap<String, String>,
     metadata: &BTreeMap<String, String>,
 ) -> Option<Entry> {
@@ -698,7 +829,10 @@ fn drift(
                 .insert(k.clone(), have.cloned().unwrap_or_default());
         }
     }
-    for k in before.metadata.keys() {
+    let referenced = unresolved
+        .iter()
+        .filter(|k| !before.metadata.contains_key(*k));
+    for k in before.metadata.keys().chain(referenced) {
         let have = present(metadata, k);
         let was = present(&before.metadata, k);
         if was != have && !union_holds(k, was, have) {
@@ -797,6 +931,15 @@ fn union_holds(k: &str, was: Option<&String>, have: Option<&String>) -> bool {
 /// never set (dendro's `writer_sessions`, a legacy `producer_epochs`) are left
 /// alone.
 ///
+/// The layers are written with each entry's value of at least
+/// [`REF_MIN_BYTES`] that is also the merged value of its key, other than
+/// [`PRODUCER_NAME`] and the [`UNION_KEYS`], as a reference ([`REFS_FIELD`])
+/// to the merged key, so the source stores it once. A key a resolved
+/// reference names that the layers no longer set is removed, as one they set
+/// before this write is: a writer that does not read references (0.15.2 and
+/// earlier) does not see the key in its fold, so its unset of it leaves the
+/// key.
+///
 /// # Errors
 ///
 /// A refused entry, and a layer key (`metriken.layer.*`) in `metadata` that
@@ -831,9 +974,20 @@ pub fn append(
         ),
     };
     let before = layers.merged();
+    // Keys a stored reference resolved for: the source's value of each is a
+    // layered value, so one the layers no longer set is removed below, even
+    // when a writer that does not read references unset it.
+    let mut resolved = stored_refs(metadata);
 
     if !derived {
-        if let Some(mut external) = drift(&layers.merged_with_removals(), labels, metadata) {
+        let unresolved = unresolved_refs(&layers);
+        resolved.retain(|k| !unresolved.contains(k));
+        if let Some(mut external) = drift(
+            &layers.merged_with_removals(),
+            &unresolved,
+            labels,
+            metadata,
+        ) {
             let user = layers.get_mut(Layer::User);
             external.seq = user.next_seq(Layer::User)?;
             external.id = format!("external-{}-{}", external.seq, entry.id);
@@ -873,7 +1027,7 @@ pub fn append(
     let after = layers.merged();
 
     *labels = after.labels;
-    for key in before.metadata.keys() {
+    for key in before.metadata.keys().chain(&resolved) {
         if !after.metadata.contains_key(key) {
             metadata.remove(key);
         }
@@ -887,8 +1041,7 @@ pub fn append(
     }
     metadata.extend(after.metadata);
     for layer in Layer::ORDER {
-        let encoded =
-            serde_json::to_string(layers.get(layer)).expect("a layer document always serializes");
+        let encoded = encode(layers.get(layer), metadata);
         metadata.insert(layer.key().to_string(), encoded);
     }
     Ok(true)
@@ -1404,13 +1557,9 @@ mod tests {
         assert!(stored.get("metadata").is_none(), "{stored}");
     }
 
-    /// A producer whose handshake metadata carries a large template: the
-    /// source's metadata holds the template in the producer layer's entry and
-    /// in the merged top-level key, and not a third time in a layer cache.
-    #[test]
-    fn a_large_template_is_stored_twice_not_three_times() {
-        // A JSON document of about 174 kB (170 KiB), quotes and all, as a
-        // template is.
+    /// A JSON document of about 174 kB (170 KiB), quotes and all, as a
+    /// template is.
+    fn large_template(tag: &str) -> String {
         let mut template = String::from("{\"sections\":[");
         let mut i = 0;
         while template.len() < 170 * 1024 {
@@ -1418,13 +1567,55 @@ mod tests {
                 template.push(',');
             }
             template.push_str(&format!(
-                "{{\"id\":\"panel-{i}\",\"title\":\"Panel {i}\",\
+                "{{\"id\":\"panel-{i}\",\"title\":\"Panel {i}{tag}\",\
                  \"query\":\"sum(rate(metric_{i}[5m]))\",\"unit\":\"bytes\"}}"
             ));
             i += 1;
         }
         template.push_str("]}");
+        template
+    }
 
+    /// How many times `value` is stored in `metadata`, as a value or inside
+    /// a layer document's JSON.
+    fn copies(metadata: &BTreeMap<String, String>, value: &str) -> usize {
+        let quoted = serde_json::to_string(value).unwrap();
+        let escaped = &quoted[1..quoted.len() - 1];
+        metadata
+            .values()
+            .map(|v| {
+                if v == value {
+                    1
+                } else {
+                    v.matches(escaped).count()
+                }
+            })
+            .sum()
+    }
+
+    fn metadata_bytes(m: &BTreeMap<String, String>) -> usize {
+        m.iter().map(|(k, v)| k.len() + v.len()).sum()
+    }
+
+    fn handshake(id: &str, from_ts: u64, epoch: &str, template: &str) -> Entry {
+        let mut e = entry(id, "producer", &[("host", "h")]);
+        e.from_ts = Some(from_ts);
+        e.epoch = Some(epoch.to_string());
+        e.metadata = map(&[
+            ("producer_name", "agent"),
+            ("version", "1.0.0"),
+            ("dashboard", template),
+        ]);
+        e
+    }
+
+    /// A producer whose handshake metadata carries a large template: the
+    /// source's metadata holds the template once, in the merged top-level
+    /// key, the producer layer's entry holding a reference to it; a reader
+    /// gives the entry its value back.
+    #[test]
+    fn a_large_template_is_stored_once() {
+        let template = large_template("");
         let mut labels = map(&[("source", "agent")]);
         let mut metadata = BTreeMap::new();
         put(
@@ -1433,41 +1624,267 @@ mod tests {
             Layer::Recorder,
             entry("r", "recorder", &[("instance", "http://h:4241")]),
         );
-        let mut handshake = entry("p", "producer", &[("host", "h")]);
-        handshake.metadata = map(&[
-            ("producer_name", "agent"),
-            ("version", "1.0.0"),
-            ("dashboard", &template),
-        ]);
-        put(&mut labels, &mut metadata, Layer::Producer, handshake);
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("p", 1, "A", &template),
+        );
 
-        let size = |m: &BTreeMap<String, String>| -> usize {
-            m.iter().map(|(k, v)| k.len() + v.len()).sum()
-        };
-        let stored = size(&metadata);
-        // The same source as metriken-storage 0.15 stored it: each layer
-        // document with its cache.
+        let stored = metadata_bytes(&metadata);
+        // The same source as metriken-storage 0.15.2 stored it: each entry
+        // holding its values.
         let layers = Layers::read(&metadata).unwrap().unwrap();
-        let mut cached = metadata.clone();
+        let mut whole = metadata.clone();
         for layer in Layer::ORDER {
-            let doc = layers.get(layer);
-            let mut value = serde_json::to_value(doc).unwrap();
-            value["labels"] = serde_json::to_value(&doc.labels).unwrap();
-            value["metadata"] = serde_json::to_value(&doc.metadata).unwrap();
-            cached.insert(layer.key().to_string(), value.to_string());
+            whole.insert(
+                layer.key().to_string(),
+                serde_json::to_string(layers.get(layer)).unwrap(),
+            );
         }
-        let with_cache = size(&cached);
         eprintln!(
-            "template {} B; source metadata {stored} B, {with_cache} B with the layer caches",
-            template.len()
+            "template {} B; source metadata {stored} B, {} B with each entry holding its values",
+            template.len(),
+            metadata_bytes(&whole)
         );
-        assert_eq!(metadata["dashboard"], template);
+        assert_eq!(copies(&metadata, &template), 1);
+        assert_eq!(copies(&whole, &template), 2);
         let t = template.len();
-        assert!(
-            stored < 2 * t + 2 * t / 5,
-            "{stored} B for a {t} B template"
+        assert!(stored < t + t / 50, "{stored} B for a {t} B template");
+
+        // The reader's view is the one every entry holding its values gives.
+        assert_eq!(metadata["dashboard"], template);
+        assert_eq!(layers.merged().metadata["dashboard"], template);
+        let p = &layers.producer.entries[0];
+        assert_eq!(p.metadata["dashboard"], template);
+        assert!(p.extra.is_empty(), "{:?}", p.extra);
+        assert_eq!(layers.producer.metadata["dashboard"], template);
+    }
+
+    /// A producer that restarts and resends its template stores it once
+    /// however many epochs carry it, and a resend in one epoch still appends
+    /// nothing.
+    #[test]
+    fn a_restarted_producer_stores_its_template_once() {
+        let template = large_template("");
+        let (mut labels, mut metadata) = (BTreeMap::new(), BTreeMap::new());
+        for (i, epoch) in ["A", "B", "C"].iter().enumerate() {
+            let from = 100 * i as u64;
+            assert!(put(
+                &mut labels,
+                &mut metadata,
+                Layer::Producer,
+                handshake(&format!("p{i}"), from, epoch, &template),
+            ));
+            assert!(!put(
+                &mut labels,
+                &mut metadata,
+                Layer::Producer,
+                handshake(&format!("q{i}"), from + 1, epoch, &template),
+            ));
+        }
+        assert_eq!(copies(&metadata, &template), 1);
+        let layers = Layers::read(&metadata).unwrap().unwrap();
+        assert_eq!(layers.producer.entries.len(), 3);
+        for e in &layers.producer.entries {
+            assert_eq!(e.metadata["dashboard"], template, "{}", e.id);
+        }
+    }
+
+    /// A large value a higher layer overrides is stored whole in its entry,
+    /// since the merged key no longer holds it, and comes back when the
+    /// override is unset; the override is stored once.
+    #[test]
+    fn a_large_value_comes_back_when_its_override_is_unset() {
+        let declared = large_template("");
+        let chosen = large_template(" (mine)");
+        let (mut labels, mut metadata) = (BTreeMap::new(), BTreeMap::new());
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("p", 1, "A", &declared),
         );
-        assert!(with_cache > 3 * t, "{with_cache} B for a {t} B template");
+        let mut mine = entry("u", "annotate", &[]);
+        mine.metadata = map(&[("dashboard", &chosen)]);
+        put(&mut labels, &mut metadata, Layer::User, mine);
+        assert_eq!(metadata["dashboard"], chosen);
+        assert_eq!(copies(&metadata, &chosen), 1);
+        assert_eq!(copies(&metadata, &declared), 1);
+
+        let mut undo = entry("v", "annotate", &[]);
+        undo.unset_metadata = vec!["dashboard".to_string()];
+        put(&mut labels, &mut metadata, Layer::User, undo);
+        assert_eq!(metadata["dashboard"], declared);
+        assert_eq!(copies(&metadata, &declared), 1);
+        // The unset entry does not remove the user entry that set it.
+        assert_eq!(copies(&metadata, &chosen), 1);
+
+        // A recorder value under the producer's comes back when the
+        // producer unsets its own.
+        let mut opened = entry("r", "recorder", &[]);
+        opened.metadata = map(&[("dashboard", &chosen)]);
+        put(&mut labels, &mut metadata, Layer::Recorder, opened);
+        assert_eq!(metadata["dashboard"], declared);
+        let mut unset = entry("p2", "producer", &[]);
+        unset.from_ts = Some(2);
+        unset.unset_metadata = vec!["dashboard".to_string()];
+        put(&mut labels, &mut metadata, Layer::Producer, unset);
+        assert_eq!(metadata["dashboard"], chosen);
+        assert_eq!(copies(&metadata, &chosen), 1);
+    }
+
+    /// A referenced value changed outside `append` (dendro's
+    /// `update_source_metadata`) is kept as a user entry by the next
+    /// `append`, as a change to a value stored in the entry is. The entry's
+    /// own value is not known any more: its reference stays, unresolved.
+    #[test]
+    fn a_referenced_value_changed_outside_append_is_kept() {
+        let declared = large_template("");
+        let edited = large_template(" (edited)");
+        let (mut labels, mut metadata) = (BTreeMap::new(), BTreeMap::new());
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("p", 1, "A", &declared),
+        );
+        metadata.insert("dashboard".to_string(), edited.clone());
+
+        let layers = Layers::read(&metadata).unwrap().unwrap();
+        assert!(!layers.producer.metadata.contains_key("dashboard"));
+        assert!(layers.producer.entries[0].extra.contains_key(REFS_FIELD));
+
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::User,
+            entry("u", "viewer", &[("zone", "a")]),
+        );
+        assert_eq!(metadata["dashboard"], edited);
+        let layers = Layers::read(&metadata).unwrap().unwrap();
+        let external = &layers.user.entries[0];
+        assert_eq!(external.by, "external");
+        assert_eq!(external.metadata["dashboard"], edited);
+        assert_eq!(copies(&metadata, &edited), 1);
+
+        // A later handshake does not replace the edit.
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("p2", 2, "B", &declared),
+        );
+        assert_eq!(metadata["dashboard"], edited);
+    }
+
+    /// A writer that does not read references (metriken-storage 0.15.2 and
+    /// earlier) appends an entry unsetting a referenced key: its fold does
+    /// not see the key, so it leaves the merged key. The next `append`
+    /// removes it.
+    #[test]
+    fn an_unset_appended_without_references_removes_the_key_next_write() {
+        let template = large_template("");
+        let (mut labels, mut metadata) = (BTreeMap::new(), BTreeMap::new());
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("p", 1, "A", &template),
+        );
+        // What that writer leaves: the entry added to the stored document,
+        // the merged key untouched.
+        let mut doc: serde_json::Value = serde_json::from_str(&metadata[PRODUCER_KEY]).unwrap();
+        doc["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "old", "seq": 1, "by": "producer", "from_ts": 2,
+                "unset_metadata": ["dashboard"],
+            }));
+        metadata.insert(PRODUCER_KEY.to_string(), doc.to_string());
+        assert!(!Layers::read(&metadata)
+            .unwrap()
+            .unwrap()
+            .merged()
+            .metadata
+            .contains_key("dashboard"));
+
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::User,
+            entry("u", "viewer", &[("zone", "a")]),
+        );
+        assert!(!metadata.contains_key("dashboard"), "{:?}", metadata.keys());
+    }
+
+    /// A `descriptions` value is stored whole in each entry however large,
+    /// so a writer that does not read references merges a later entry's
+    /// value with it rather than writing the later one alone over the merged
+    /// key. A value under [`REF_MIN_BYTES`] is stored whole too.
+    #[test]
+    fn union_keys_and_small_values_are_stored_whole() {
+        let names: serde_json::Map<String, serde_json::Value> = (0..400)
+            .map(|i| (format!("metric_{i}"), format!("Description {i}").into()))
+            .collect();
+        let descriptions = serde_json::Value::Object(names).to_string();
+        assert!(descriptions.len() >= REF_MIN_BYTES);
+        let small = "x".repeat(REF_MIN_BYTES - 1);
+        let (mut labels, mut metadata) = (BTreeMap::new(), BTreeMap::new());
+        let mut r = entry("r", "recorder", &[]);
+        r.metadata = map(&[("descriptions", &descriptions), ("note", &small)]);
+        put(&mut labels, &mut metadata, Layer::Recorder, r);
+        assert_eq!(copies(&metadata, &descriptions), 2);
+        assert_eq!(copies(&metadata, &small), 2);
+        assert!(!metadata[RECORDER_KEY].contains(REFS_FIELD));
+    }
+
+    /// A source written by metriken-storage 0.6.0 (layer caches stored) and
+    /// one written by 0.15.2 read back with the merged labels and metadata
+    /// that version read, and the next `append` stores the template once.
+    /// The fixtures were written by those versions' `layers::append`.
+    #[test]
+    fn a_source_written_by_an_earlier_version_reads_the_same() {
+        for fixture in [
+            include_str!("../tests/data/layers-v0.6.0.json"),
+            include_str!("../tests/data/layers-v0.15.2.json"),
+        ] {
+            #[derive(Deserialize)]
+            struct Written {
+                labels: BTreeMap<String, String>,
+                metadata: BTreeMap<String, String>,
+                merged_labels: BTreeMap<String, String>,
+                merged_metadata: BTreeMap<String, String>,
+            }
+            let w: Written = serde_json::from_str(fixture).unwrap();
+            let template = w.metadata["dashboard"].clone();
+            assert!(template.len() >= REF_MIN_BYTES);
+            // Two entries and the key, and 0.6.0's producer layer cache.
+            assert!(copies(&w.metadata, &template) >= 3);
+
+            let merged = Layers::read(&w.metadata).unwrap().unwrap().merged();
+            assert_eq!(merged.labels, w.merged_labels);
+            assert_eq!(merged.metadata, w.merged_metadata);
+
+            let (mut labels, mut metadata) = (w.labels.clone(), w.metadata.clone());
+            put(
+                &mut labels,
+                &mut metadata,
+                Layer::User,
+                entry("u", "viewer", &[("zone", "a")]),
+            );
+            assert_eq!(copies(&metadata, &template), 1);
+            let after = Layers::read(&metadata).unwrap().unwrap().merged();
+            let mut expected = w.merged_metadata.clone();
+            assert_eq!(after.metadata, expected);
+            expected = w.merged_labels.clone();
+            expected.insert("zone".to_string(), "a".to_string());
+            assert_eq!(after.labels, expected);
+            for (k, v) in &after.metadata {
+                assert_eq!(metadata.get(k), Some(v), "{k}");
+            }
+        }
     }
 
     /// A user entry removes a label the producer declared by setting it to

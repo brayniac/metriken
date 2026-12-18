@@ -275,6 +275,25 @@ Requires metriken-storage 0.14.2.
   kept under a fresh uuid as rows of its origin (metriken-storage's
   `SourceInfo::identity`), as it lists a copy under the origin's uuid.
 
+### metriken-storage (unreleased)
+
+- **Changed:** a large value in a source's identity layers is stored once.
+  A layer entry's metadata value of at least 4 KiB (`layers::REF_MIN_BYTES`)
+  that is also the source's merged value of that key is written as a
+  reference (an XXH3-128 digest in the entry's new `metadata_refs` field) to
+  the merged key, which holds the value. A source whose producer handshake
+  carries a 174,128 B template goes from 379,254 B of metadata to 174,655 B,
+  and a producer that restarts and resends it no longer adds a copy per
+  epoch. `Layers::read` and `read_recorder` give each entry its value back,
+  so their output is unchanged; a reference whose key was changed outside
+  `layers::append` is left unresolved, and the next `append` records the
+  change as a user entry, as it does for a value stored in the entry.
+  `producer_name` and `descriptions` are always stored in the entry.
+  metriken-storage 0.6.0 through 0.15.2 read the merged key as before, but
+  their `Layers::read` gives an entry without a referenced value, and its
+  `merged()` lacks the key; an entry such a version appends that unsets the
+  key leaves the merged key in place until the next `append` by this version.
+
 ### metriken-storage 0.15.2
 
 - **Changed:** an identity layer document (`metriken.layer.recorder`,
