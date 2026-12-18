@@ -7196,8 +7196,9 @@ fn a_subquery_reads_no_further_than_its_range_past_the_query() {
             .query(q, Some(1200.0))
             .unwrap_or_else(|e| panic!("{q}: {e}"));
         let furthest = source.ends.lock().unwrap().iter().copied().max().unwrap();
-        // Nested, the outer lookahead's inner grid ends 70 s on, and its
-        // inner subquery's own lookahead 70 s past that.
+        // Nested, the outer lookahead's inner grid ends at 1260 s, 60 s on,
+        // and its inner subquery reads to its own lookahead's end (1320 s)
+        // and the counter's interval and a step past it.
         let bound = if q.starts_with("rate(rate") {
             1360
         } else {
@@ -7276,6 +7277,43 @@ fn a_gap_longer_than_a_subquerys_range_ends_the_data() {
                 assert!((g - w).abs() < 1e-9, "{q} at {t}: {g} {w}");
             }
         }
+    }
+}
+
+/// A run of inner points after a gap longer than the range that starts
+/// between the query's last grid point and an unaligned end gives no point
+/// there: `rate(c[1m:5s])` over rows at 1000–1100 s and 1190–1300 s, at a
+/// step of 3 s from 1050 s to 1190 s, ends at 1104 s (1188 s is in the
+/// gap), as the same grid over a longer range does.
+#[test]
+fn a_run_starting_after_an_unaligned_end_gives_no_point() {
+    let mut source = Memory::new(1000);
+    let secs: Vec<u64> = (0u64..=300).filter(|s| *s <= 100 || *s >= 190).collect();
+    source.add_counter(
+        "c",
+        Counter {
+            labels: Labels::default(),
+            timestamps: secs.iter().map(|s| (1000 + s) * 1_000_000_000).collect(),
+            values: secs.iter().map(|s| s * 10).collect(),
+            windows: None,
+        },
+    );
+    let engine = QueryEngine::new(Arc::new(source));
+    for q in ["rate(c[1m:5s])", "increase(c[1m:5s])"] {
+        let got = range_values(&engine, q, 1050.0, 1190.0, 3.0).remove(0);
+        let longer: Vec<(f64, f64)> = range_values(&engine, q, 1050.0, 1250.0, 3.0)
+            .remove(0)
+            .into_iter()
+            .filter(|p| p.0 <= 1190.0)
+            .collect();
+        assert_eq!(got, longer, "{q}");
+        assert_eq!(got.last().map(|p| p.0), Some(1104.0), "{q}");
+        assert!(
+            range_values(&engine, q, 1185.0, 1190.0, 3.0)
+                .into_iter()
+                .all(|s| s.iter().all(|p| p.0 != 1190.0)),
+            "{q}"
+        );
     }
 }
 

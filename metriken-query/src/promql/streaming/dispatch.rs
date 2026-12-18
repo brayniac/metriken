@@ -2504,6 +2504,12 @@ where
     // `(t − range, t]`: a window of `range` less a nanosecond, both ends
     // included.
     let open_range = range_ns.saturating_sub(1);
+    // Where a producer epoch starts, for the functions that read a restart
+    // as the selector does: no increase across it.
+    let epochs = match (agg, call.func.name) {
+        (None, "rate" | "increase" | "irate") => epoch_starts(ctx, &sq.expr),
+        _ => Vec::new(),
+    };
     let out: SeriesSet<'a> = series
         .into_iter()
         .zip(next)
@@ -2531,71 +2537,140 @@ where
                     // The stretches with no point: from a step past each
                     // inner point that ends its data to the next inner point.
                     let dead = dead_stretches(&timestamps, next.is_some(), step_ns, gap_ns);
-                    let producer: Box<dyn Iterator<Item = Point> + 'a> =
-                        if call.func.name == "irate" {
-                            Box::new(ctx.place(ValuesIrate::new(
-                                timestamps,
-                                values,
-                                interpolated,
+                    let producer: Box<dyn Iterator<Item = Point> + 'a> = if call.func.name
+                        == "irate"
+                    {
+                        // Each producer epoch's points apart: the run
+                        // before a restart answers until the run after
+                        // it has two points.
+                        let parts = epoch_runs(&timestamps, (0, timestamps.len()), &epochs);
+                        let next_t = next.map(|n| n.0);
+                        let switches: Vec<u64> = parts
+                            .iter()
+                            .map(|&part| epoch_switch(&timestamps, part, next_t, step_ns))
+                            .collect();
+                        let mut out: Vec<Box<dyn Iterator<Item = Point> + 'a>> = Vec::new();
+                        for (m, &(a, b)) in parts.iter().enumerate() {
+                            let from = if m == 0 { 0 } else { switches[m] };
+                            let until = switches.get(m + 1).copied().unwrap_or(u64::MAX);
+                            let irate = ctx.place(ValuesIrate::new(
+                                timestamps[a..b].to_vec(),
+                                values[a..b].to_vec(),
+                                interpolated[a..b].to_vec(),
                                 ctx.start_ns,
                                 ctx.end_ns,
                                 ctx.step_ns,
                                 open_range,
-                            )))
-                        } else {
-                            Box::new(
-                                ctx.place(
-                                    GaugeDeriv::new(
-                                        timestamps,
-                                        values,
-                                        ctx.start_ns,
-                                        ctx.end_ns,
-                                        ctx.step_ns,
-                                        open_range,
-                                        false,
-                                    )
-                                    .with_interpolated(interpolated),
-                                ),
-                            )
-                        };
+                            ));
+                            out.push(Box::new(irate.filter(move |p| p.t >= from && p.t < until)));
+                        }
+                        Box::new(out.into_iter().flatten())
+                    } else {
+                        Box::new(
+                            ctx.place(
+                                GaugeDeriv::new(
+                                    timestamps,
+                                    values,
+                                    ctx.start_ns,
+                                    ctx.end_ns,
+                                    ctx.step_ns,
+                                    open_range,
+                                    false,
+                                )
+                                .with_interpolated(interpolated),
+                            ),
+                        )
+                    };
                     Box::new(producer.filter(move |p| !in_stretches(&dead, p.t)))
                 }
                 // `rate` and `increase`: each run of inner points between
-                // two ends of the data is a counter of its own, which holds
-                // its last value for a step; the last run's right edge
-                // interpolates to the next inner point.
+                // two ends of the data, and each producer epoch's part of
+                // it, is a counter of its own. A run that ends the data
+                // holds its last value for a step; the part before a
+                // restart holds it until the part after has a value of its
+                // own ([`epoch_switch`]); the last run's right edge
+                // interpolates to the next inner point, unless that is in a
+                // later epoch, when the last run holds to it.
                 (None, name) => {
                     let increase = name == "increase";
+                    let last_t = timestamps.last().copied();
+                    let next_epoch = next.filter(|n| {
+                        last_t.is_some_and(|l| {
+                            let k = epochs.partition_point(|e| *e <= l);
+                            epochs.get(k).is_some_and(|e| *e <= n.0)
+                        })
+                    });
+                    let next = next.filter(|_| next_epoch.is_none());
                     let runs = runs(&timestamps, gap_ns);
                     let count = runs.len();
                     let mut out: Vec<Box<dyn Iterator<Item = Point> + 'a>> = Vec::new();
-                    for (k, (i, j)) in runs.into_iter().enumerate() {
-                        let mut ts = timestamps[i..j].to_vec();
-                        let mut vs = values[i..j].to_vec();
-                        let mut fs = interpolated[i..j].to_vec();
+                    for (k, run) in runs.into_iter().enumerate() {
                         let is_last = k + 1 == count;
-                        let hold = !is_last || next.is_none();
-                        if let (true, Some((t, v, f))) = (is_last, next) {
-                            ts.push(t);
-                            vs.push(v);
-                            fs.push(f);
+                        let parts = epoch_runs(&timestamps, run, &epochs);
+                        let next_t = next.filter(|_| is_last).map(|n| n.0);
+                        let switches: Vec<u64> = parts
+                            .iter()
+                            .map(|&part| epoch_switch(&timestamps, part, next_t, step_ns))
+                            .collect();
+                        for (m, &(i, j)) in parts.iter().enumerate() {
+                            let mut ts = timestamps[i..j].to_vec();
+                            let mut vs = values[i..j].to_vec();
+                            let mut fs = interpolated[i..j].to_vec();
+                            let last_part = m + 1 == parts.len();
+                            let last = timestamps[j - 1];
+                            // The end (exclusive) of the hold past the
+                            // part's last point; none when its right edge
+                            // reads the next inner point.
+                            let hold_end = match (switches.get(m + 1), is_last && last_part) {
+                                (Some(&switch), _) => Some(switch.max(last.saturating_add(1))),
+                                (None, true) => match (next, next_epoch) {
+                                    (Some((t, v, f)), _) => {
+                                        ts.push(t);
+                                        vs.push(v);
+                                        fs.push(f);
+                                        None
+                                    }
+                                    (None, Some((t, ..))) => Some(
+                                        t.saturating_add(step_ns).max(last.saturating_add(step_ns)),
+                                    ),
+                                    (None, None) => Some(last.saturating_add(step_ns)),
+                                },
+                                (None, false) => Some(last.saturating_add(step_ns)),
+                            };
+                            // A run after the first starts at its first
+                            // point; an epoch's part after the first where
+                            // it takes over.
+                            let from = match (m, k) {
+                                (0, 0) => 0,
+                                (0, _) => timestamps[i],
+                                _ => switches[m],
+                            };
+                            let to = hold_end.map_or(u64::MAX, |h| h - 1);
+                            // After a restart, `increase` is the part's rate
+                            // times the range: its windows spanning the
+                            // restart hold only its own points, and the
+                            // restart adds no increase, nor takes away the
+                            // part of the window before it.
+                            let after_restart = increase && m > 0;
+                            let rate = subquery_rate(
+                                ctx,
+                                (ts, vs, fs),
+                                (from, to),
+                                range_ns,
+                                step_ns,
+                                increase && !after_restart,
+                                hold_end,
+                            );
+                            out.push(if after_restart {
+                                let range_s = range_ns as f64 / 1e9;
+                                Box::new(rate.map(move |mut p| {
+                                    p.v *= range_s;
+                                    p
+                                }))
+                            } else {
+                                Box::new(rate)
+                            });
                         }
-                        // A run after the first starts at its first point.
-                        let from = if k == 0 { 0 } else { timestamps[i] };
-                        let to = if hold {
-                            timestamps[j - 1].saturating_add(step_ns - 1)
-                        } else {
-                            u64::MAX
-                        };
-                        out.push(Box::new(subquery_rate(
-                            ctx,
-                            (ts, vs, fs),
-                            (from, to),
-                            range_ns,
-                            step_ns,
-                            increase,
-                            hold,
-                        )));
                     }
                     Box::new(out.into_iter().flatten())
                 }
@@ -2694,6 +2769,85 @@ fn runs(timestamps: &[u64], gap_ns: u64) -> Vec<(usize, usize)> {
     out
 }
 
+/// The times at which a producer epoch after a source's first starts (its
+/// member's `lo`, [`per_source::Member`]), over the members of the query's
+/// process groups that hold a counter `expr` names, in order. `rate`,
+/// `irate` and `increase` of a subquery read the inner points on either
+/// side of one apart ([`epoch_runs`]), as the selector reads each epoch as
+/// a member of its own: a restart adds no increase.
+fn epoch_starts(ctx: &Ctx<'_>, expr: &Expr) -> Vec<u64> {
+    let Some(groups) = ctx.groups else {
+        return Vec::new();
+    };
+    let names = metric_names(expr);
+    let mut out = Vec::new();
+    for part in &groups.parts {
+        let per_source::Part::Group(members) = part else {
+            continue;
+        };
+        let holding: Vec<&per_source::Member> = members
+            .iter()
+            .filter(|m| m.epoch.is_some())
+            .filter(|m| {
+                let held = m.source.counter_names();
+                names.iter().any(|n| held.iter().any(|h| h == n))
+            })
+            .collect();
+        for m in &holding {
+            // Not the source's first epoch.
+            if holding.iter().any(|o| o.same_source(m) && o.lo < m.lo) {
+                out.push(m.lo);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The run `[i, j)` of `timestamps` split at each of `epochs` (in order)
+/// inside it: a part starts at the first point at or after an epoch's
+/// start that is after the run's first point.
+fn epoch_runs(timestamps: &[u64], (i, j): (usize, usize), epochs: &[u64]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = i;
+    if i < j {
+        let lo = epochs.partition_point(|e| *e <= timestamps[i]);
+        for &e in &epochs[lo..] {
+            let k = i + timestamps[i..j].partition_point(|t| *t < e);
+            if k >= j {
+                break;
+            }
+            if k > start {
+                out.push((start, k));
+                start = k;
+            }
+        }
+    }
+    if start < j {
+        out.push((start, j));
+    }
+    out
+}
+
+/// Where the epoch run `[a, b)` of `timestamps` takes over from the run
+/// before it: at its second point, the first at which it has a value of
+/// its own, or a step past its first when it has one (`next`, the series'
+/// first inner point past the grid, standing in for a run that ends the
+/// series). The run before answers the query's points before it.
+fn epoch_switch(
+    timestamps: &[u64],
+    (a, b): (usize, usize),
+    next: Option<u64>,
+    step_ns: u64,
+) -> u64 {
+    match (b - a >= 2, next) {
+        (true, _) => timestamps[a + 1],
+        (false, Some(n)) if b == timestamps.len() => n,
+        _ => timestamps[a].saturating_add(step_ns),
+    }
+}
+
 /// The stretches of time (from, to, both included) where a function of a
 /// subquery gives no point: from a step past each inner point that ends
 /// its series' data (one followed by a gap longer than `gap_ns`, or the
@@ -2747,7 +2901,7 @@ fn subquery_rate<'a>(
     range_ns: u64,
     step_ns: u64,
     increase: bool,
-    hold: bool,
+    hold_end: Option<u64>,
 ) -> impl Iterator<Item = Point> + 'a {
     // The times of the interpolated inner points.
     let flagged: Vec<u64> = timestamps
@@ -2790,9 +2944,9 @@ fn subquery_rate<'a>(
             rate
         }
     };
-    // The value at the last inner point, held for less than a step past it.
-    let held = hold
-        .then(|| {
+    // The value at the last inner point, held until `hold_end`.
+    let held = hold_end
+        .map(|_| {
             producer(timestamps.clone(), values.clone(), last, last, 1)
                 .at_points(std::sync::Arc::from([last]))
                 .next()
@@ -2802,26 +2956,34 @@ fn subquery_rate<'a>(
             p.interpolated |= reads_flagged(last);
             p
         });
-    let hold_end = last.saturating_add(step_ns);
+    let hold_end = hold_end.unwrap_or(last);
     let in_hold = move |t: u64| t > last && t < hold_end;
     let query_step = ctx.step_ns;
     // The query's grid points from `from` to `to`, so a run of inner points
-    // is not evaluated over the whole query; explicit timestamps are
-    // filtered below.
+    // is not evaluated over the whole query. A run with none (one starting
+    // after the last grid point) gives no point: `start_ns` past `end_ns`.
+    // Explicit timestamps are those of the run's span when they are in
+    // order, else all of them, filtered below.
     let (start_ns, end_ns) = match (&ctx.eval_timestamps, query_step) {
         (None, step) if step > 0 && from > ctx.start_ns => {
             let k = (from - ctx.start_ns).div_ceil(step);
-            let start = ctx
-                .start_ns
-                .saturating_add(k.saturating_mul(step))
-                .min(ctx.end_ns);
-            (start, ctx.end_ns.min(to).max(start))
+            let start = ctx.start_ns.saturating_add(k.saturating_mul(step));
+            (start, ctx.end_ns.min(to))
         }
-        (None, _) => (ctx.start_ns, ctx.end_ns.min(to).max(ctx.start_ns)),
+        (None, _) => (ctx.start_ns, ctx.end_ns.min(to)),
         (Some(_), _) => (ctx.start_ns, ctx.end_ns),
     };
+    let points: Option<std::sync::Arc<[u64]>> = ctx.eval_timestamps.as_ref().map(|points| {
+        if points.windows(2).all(|w| w[0] < w[1]) {
+            let lo = points.partition_point(|t| *t < from);
+            let hi = points.partition_point(|t| *t <= to);
+            std::sync::Arc::from(&points[lo..hi.max(lo)])
+        } else {
+            points.clone()
+        }
+    });
     // The query's points in the hold, in the order the producer gives them.
-    let hold_points: Vec<u64> = match (&held, &ctx.eval_timestamps) {
+    let hold_points: Vec<u64> = match (&held, &points) {
         (None, _) => Vec::new(),
         (Some(_), Some(points)) => {
             let mut out: Vec<u64> = Vec::new();
@@ -2848,8 +3010,8 @@ fn subquery_rate<'a>(
         }
     };
     let rate = producer(timestamps, values, start_ns, end_ns, query_step);
-    let rate = match &ctx.eval_timestamps {
-        Some(points) => rate.at_points(points.clone()),
+    let rate = match points {
+        Some(points) => rate.at_points(points),
         None => rate,
     };
     let held = hold_points.into_iter().filter_map(move |t| {

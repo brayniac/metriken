@@ -759,14 +759,12 @@ fn each_point_is_one_sources_rate() {
     }
 }
 
-/// Case 1: one source spanning a restart (two producer epochs). Each epoch's
-/// `from_ts` starts a new run of rows, so no increase is taken across it:
-/// `rate(cpu_cycles[1m])` has no spike at the restart, whatever value the
-/// counter restarts at.
-#[test]
-fn a_restart_is_a_counter_reset_without_a_spike() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("restart.dendro");
+/// One source of `cpu_cycles{host="a"}` counting 1000/s, rows each second
+/// from 10:00 to 10:10, whose producer restarts at 10:05 (epochs `e1` and
+/// `e2`): the counter is rebased from about 10e9 to 5e9 there. Returns the
+/// reader and the restart's time.
+fn restart_fixture(dir: &Path) -> (ArchiveReader, u64) {
+    let path = dir.join("restart.dendro");
     let restart = at(10, 5, 0);
     // Before the restart the counter has counted for a long time; after it,
     // the new process's counter starts at half that, which a reset taken as
@@ -794,7 +792,17 @@ fn a_restart_is_a_counter_reset_without_a_spike() {
             read,
         )],
     );
-    let reader = open(&path);
+    (open(&path), restart)
+}
+
+/// Case 1: one source spanning a restart (two producer epochs). Each epoch's
+/// `from_ts` starts a new run of rows, so no increase is taken across it:
+/// `rate(cpu_cycles[1m])` has no spike at the restart, whatever value the
+/// counter restarts at.
+#[test]
+fn a_restart_is_a_counter_reset_without_a_spike() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, restart) = restart_fixture(dir.path());
     let window = (at(10, 2, 0), at(10, 8, 0), 1.0);
     for query in ["rate(cpu_cycles[1m])", "irate(cpu_cycles[5s])"] {
         let s = one_series(&reader, query, window);
@@ -824,6 +832,92 @@ fn a_restart_is_a_counter_reset_without_a_spike() {
                 "deriv at {}: {v}",
                 (t - BASE) / S
             );
+        }
+    }
+}
+
+/// `rate`, `increase` and `irate` of a subquery of a counter whose producer
+/// restarts read each epoch's inner points apart, as the selector reads
+/// each epoch as a member of its own: on the restart fixture, at the
+/// multiples of the subquery's step, `rate(cpu_cycles[1m:5s])` and
+/// `irate(cpu_cycles[1m:5s])` are `rate(cpu_cycles[1m])` and
+/// `increase(cpu_cycles[1m:5s])` is that times the range, with no
+/// spike from the rebase; every point is within 1e6 (the rebase as an
+/// increase would be 5e9), and a range starting around the restart gives
+/// the points a longer range gives.
+#[test]
+fn a_restart_inside_a_subquery_adds_no_increase() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, restart) = restart_fixture(dir.path());
+    let window = (at(10, 2, 0), at(10, 8, 0), 1.0);
+    let rate = one_series(&reader, "rate(cpu_cycles[1m])", window);
+    // `increase` of a subquery is its rate times the range, as for one
+    // epoch. Over a group, `increase(cpu_cycles[1m])` sums each epoch's
+    // part instead, which leaves out the second between the epochs' rows
+    // (59000 across the restart).
+    let mut increase = rate.clone();
+    for p in &mut increase.points {
+        p.1 *= 60.0;
+    }
+    for (query, selector) in [
+        ("rate(cpu_cycles[1m:5s])", &rate),
+        ("increase(cpu_cycles[1m:5s])", &increase),
+        ("irate(cpu_cycles[1m:5s])", &rate),
+    ] {
+        let s = one_series(&reader, query, window);
+        for &(t, v) in &s.points {
+            assert!(v.abs() < 1e6, "{query} at {}: {v}", (ns(t) - BASE) / S);
+        }
+        let mut compared = 0;
+        for &(t, want) in &selector.points {
+            if (ns(t) - BASE) % (5 * S) != 0 {
+                continue;
+            }
+            let got = s.points.iter().find(|p| p.0 == t).map(|p| p.1);
+            let got = got.unwrap_or_else(|| panic!("{query}: no point at {}", (ns(t) - BASE) / S));
+            assert!(
+                (got - want).abs() <= 1e-6 * want.abs(),
+                "{query} at {}: {got}, the selector {want}",
+                (ns(t) - BASE) / S
+            );
+            compared += 1;
+        }
+        // The selector has no point at the restart itself (10:05:00): the
+        // old epoch's member is not held past its last row and the new one
+        // holds one row. The subquery has one there, the old epoch's held.
+        assert_eq!(compared, 72, "{query}");
+        assert!(
+            s.points.iter().any(|p| ns(p.0) == restart),
+            "{query}: no point at the restart"
+        );
+        for start in [
+            restart - 30 * S,
+            restart - 2 * S,
+            restart,
+            restart + 2 * S,
+            restart + 5 * S,
+            restart + 7 * S,
+        ] {
+            let got = one_series(&reader, query, (start, window.1, 1.0));
+            let want: Vec<(f64, f64)> = s
+                .points
+                .iter()
+                .copied()
+                .filter(|p| ns(p.0) >= start)
+                .collect();
+            assert_eq!(
+                got.points.len(),
+                want.len(),
+                "{query} from {}",
+                (start - BASE) / S
+            );
+            for (g, w) in got.points.iter().zip(&want) {
+                assert!(
+                    g.0 == w.0 && (g.1 - w.1).abs() <= 1e-9 * w.1.abs(),
+                    "{query} from {}: {g:?} against {w:?}",
+                    (start - BASE) / S
+                );
+            }
         }
     }
 }
