@@ -254,7 +254,8 @@ impl Entry {
 /// document read through [`Layers::read`] or [`read_recorder`] has its cache
 /// rebuilt from the entries. One deserialized by other means has an empty
 /// cache, or, from a file written by metriken-storage 0.15.1 or earlier, the
-/// cache that file stored.
+/// cache that file stored, and its entries lack the values held by reference
+/// ([`REFS_FIELD`]); read through [`Layers::read`] or [`read_recorder`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LayerDoc {
@@ -641,6 +642,39 @@ fn resolve_refs(doc: &mut LayerDoc, metadata: &BTreeMap<String, String>) {
     }
 }
 
+/// Whether an entry of `doc` holds a reference ([`REFS_FIELD`]) that did not
+/// resolve.
+fn has_unresolved_refs(doc: &LayerDoc) -> bool {
+    doc.entries.iter().any(|e| e.extra.contains_key(REFS_FIELD))
+}
+
+/// Give each entry of `doc` the value of `from`'s metadata for each of its
+/// unresolved references ([`REFS_FIELD`]) whose digest is that value's.
+fn fill_refs_from(doc: &mut LayerDoc, from: &Entry) {
+    let mut values = BTreeMap::new();
+    for entry in &mut doc.entries {
+        let Some(serde_json::Value::Object(refs)) = entry.extra.get_mut(REFS_FIELD) else {
+            continue;
+        };
+        refs.retain(|key, digest| {
+            let Some(value) = from.metadata.get(key) else {
+                return true;
+            };
+            let known = values
+                .entry(key.clone())
+                .or_insert_with(|| value_digest(value));
+            if digest.as_str() != Some(known.as_str()) || entry.metadata.contains_key(key) {
+                return true;
+            }
+            entry.metadata.insert(key.clone(), value.clone());
+            false
+        });
+        if refs.is_empty() {
+            entry.extra.remove(REFS_FIELD);
+        }
+    }
+}
+
 /// The keys of references ([`REFS_FIELD`]) in `layers` that did not resolve.
 fn unresolved_refs(layers: &Layers) -> BTreeSet<String> {
     Layer::ORDER
@@ -797,8 +831,9 @@ fn refresh_cache(doc: &mut LayerDoc, layer: Layer) {
 /// removed. A key in `unresolved` (named by a reference whose value was
 /// changed outside `append`, so no entry's value of it is known) is layered
 /// too, and the source's value of it is a change. An empty value and an
-/// absent key are the same. A `__producer__` label the source lacks is not a removal (the layers derive it; a user entry
-/// setting it to `""` removes it). A removed key is set to `""`, which removes
+/// absent key are the same. A `__producer__` label the source lacks is not a
+/// removal (the layers derive it; a user entry setting it to `""` removes
+/// it). A removed key is set to `""`, which removes
 /// it from the merged result whichever layer sets it. A label under
 /// [`RESERVED_PREFIX`] is not taken, so `append`, which writes the merged
 /// labels whole, drops it. `None` when nothing changed.
@@ -832,7 +867,7 @@ fn drift(
     let referenced = unresolved
         .iter()
         .filter(|k| !before.metadata.contains_key(*k));
-    for k in before.metadata.keys().chain(referenced) {
+    for k in before.metadata.keys() {
         let have = present(metadata, k);
         let was = present(&before.metadata, k);
         if was != have && !union_holds(k, was, have) {
@@ -840,6 +875,12 @@ fn drift(
                 union_added(k, was, have).unwrap_or_else(|| have.cloned().unwrap_or_default());
             entry.metadata.insert(k.clone(), value);
         }
+    }
+    // No entry's value of an unresolved key is known, so the source's value
+    // is recorded whatever it is; a removal is recorded as `""`.
+    for k in referenced {
+        let value = present(metadata, k).cloned().unwrap_or_default();
+        entry.metadata.insert(k.clone(), value);
     }
     let changed = !entry.labels.is_empty() || !entry.metadata.is_empty();
     changed.then_some(entry)
@@ -1000,6 +1041,19 @@ pub fn append(
     // Before the dedupe, whose fold check places the entry by its `seq`.
     entry.seq = doc.next_seq(layer)?;
     if layer == Layer::Producer {
+        // A stored entry whose reference did not resolve (its key changed
+        // outside `append`) is compared as holding the value it referenced
+        // when the entry carries that value, so a resend of the handshake is
+        // still a repeat.
+        let filled;
+        let doc = if has_unresolved_refs(doc) {
+            let mut copy = doc.clone();
+            fill_refs_from(&mut copy, &entry);
+            filled = copy;
+            &filled
+        } else {
+            &*doc
+        };
         let winner = doc.ordered(layer).last().copied();
         let newest = doc.entries.iter().max_by_key(|e| e.seq);
         let repeats_winner = winner.is_some_and(|w| w.same_contents(&entry));
@@ -1039,9 +1093,12 @@ pub fn append(
             metadata.remove(key);
         }
     }
+    // An entry may reference only the layers' merged value of a key, not a
+    // value the source holds of a key no layer sets.
+    let after_metadata = after.metadata.clone();
     metadata.extend(after.metadata);
     for layer in Layer::ORDER {
-        let encoded = encode(layers.get(layer), metadata);
+        let encoded = encode(layers.get(layer), &after_metadata);
         metadata.insert(layer.key().to_string(), encoded);
     }
     Ok(true)
@@ -1736,8 +1793,8 @@ mod tests {
 
     /// A referenced value changed outside `append` (dendro's
     /// `update_source_metadata`) is kept as a user entry by the next
-    /// `append`, as a change to a value stored in the entry is. The entry's
-    /// own value is not known any more: its reference stays, unresolved.
+    /// `append`. The entry's own value is not known any more: its reference
+    /// stays, unresolved.
     #[test]
     fn a_referenced_value_changed_outside_append_is_kept() {
         let declared = large_template("");
@@ -1768,6 +1825,15 @@ mod tests {
         assert_eq!(external.metadata["dashboard"], edited);
         assert_eq!(copies(&metadata, &edited), 1);
 
+        // The producer resending its handshake in the same epoch appends
+        // nothing.
+        assert!(!put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("q", 1, "A", &declared),
+        ));
+
         // A later handshake does not replace the edit.
         put(
             &mut labels,
@@ -1776,6 +1842,78 @@ mod tests {
             handshake("p2", 2, "B", &declared),
         );
         assert_eq!(metadata["dashboard"], edited);
+    }
+
+    /// A referenced key removed outside `append` is recorded as a user
+    /// entry setting it to `""`, so the producer resending the same
+    /// handshake in its epoch appends nothing and does not bring it back.
+    #[test]
+    fn a_referenced_key_removed_outside_append_stays_removed() {
+        let template = large_template("");
+        let (mut labels, mut metadata) = (BTreeMap::new(), BTreeMap::new());
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("p", 1, "A", &template),
+        );
+        metadata.remove("dashboard");
+
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::User,
+            entry("u", "viewer", &[("zone", "a")]),
+        );
+        assert!(!metadata.contains_key("dashboard"));
+        let layers = Layers::read(&metadata).unwrap().unwrap();
+        let external = &layers.user.entries[0];
+        assert_eq!(external.by, "external");
+        assert_eq!(external.metadata["dashboard"], "");
+
+        assert!(!put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("q", 5, "A", &template),
+        ));
+        assert!(!metadata.contains_key("dashboard"));
+    }
+
+    /// A large value written back outside `append` to a key the layers
+    /// unset is not layered, so no entry references it and later appends
+    /// keep it. Here a producer entry holding the same value as the
+    /// write-back, but unset by a later entry, must not be stored as a
+    /// reference to it.
+    #[test]
+    fn a_large_unlayered_value_written_outside_append_is_kept() {
+        let template = large_template("");
+        let (mut labels, mut metadata) = (BTreeMap::new(), BTreeMap::new());
+        put(
+            &mut labels,
+            &mut metadata,
+            Layer::Producer,
+            handshake("p", 1, "A", &template),
+        );
+        let mut unset = entry("p2", "producer", &[]);
+        unset.from_ts = Some(2);
+        unset.unset_metadata = vec!["dashboard".to_string()];
+        put(&mut labels, &mut metadata, Layer::Producer, unset);
+        assert!(!metadata.contains_key("dashboard"));
+
+        metadata.insert("dashboard".to_string(), template.clone());
+        for zone in ["a", "b", "c"] {
+            put(
+                &mut labels,
+                &mut metadata,
+                Layer::User,
+                entry(&format!("u-{zone}"), "viewer", &[("zone", zone)]),
+            );
+            assert_eq!(metadata.get("dashboard"), Some(&template), "zone {zone}");
+        }
+        let layers = Layers::read(&metadata).unwrap().unwrap();
+        assert_eq!(layers.producer.entries[0].metadata["dashboard"], template);
+        assert!(!layers.merged().metadata.contains_key("dashboard"));
     }
 
     /// A writer that does not read references (metriken-storage 0.15.2 and
