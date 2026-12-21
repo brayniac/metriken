@@ -1144,14 +1144,32 @@ fn increase_of_a_subquery_across_a_restart_sums_each_epochs_part() {
     assert!(compared > 100, "{compared}");
 }
 
-/// An epoch of one row between two restarts (10:05 and 10:05:30, no rows
-/// between): `irate` of a subquery, at an instant query whose inner points
-/// end at that row, does not read past it into the next epoch, so it gives
-/// what a range query gives there.
+/// `irate` of a subquery, at an instant query whose inner points end
+/// before a restart, does not take the next epoch's first inner point past
+/// them for the data going on, so it gives what a range query gives there:
+/// nothing from a step past the last inner point. With a gap of 50 s
+/// spanning the restart (rows from 10:04:35 to 10:05:25 missing), an
+/// instant at 10:04:40 had the old epoch's value, which a range has not. So
+/// too for an epoch of one row between two restarts (10:05 and 10:05:30, no
+/// rows between).
 #[test]
 fn irate_of_a_subquery_does_not_look_ahead_into_a_later_epoch() {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
+    let gap = archive(
+        dir.path(),
+        "gap",
+        &[varying_spec(
+            "a",
+            0.0,
+            &[restart],
+            Some((restart - 25 * S, restart + 25 * S)),
+        )],
+    );
+    for f in ["irate", "rate", "increase"] {
+        let query = format!("{f}(cpu_cycles[1m:5s])");
+        assert_start_and_end_independent(&gap, &query, &[restart - 25 * S, restart + 25 * S]);
+    }
     let reader = archive(
         dir.path(),
         "one_row",
