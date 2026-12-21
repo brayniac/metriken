@@ -286,10 +286,11 @@ Requires metriken-storage 0.14.2.
   and a producer that restarts and resends it no longer adds a copy per
   epoch. `Layers::read` and `read_recorder` give each entry its value back,
   so their output is unchanged. A change outside `layers::append` to a key
-  an entry references is recorded as a user entry. The entry's own value is
-  lost, so unsetting that user entry leaves the key unset rather than
-  restoring the lower layer's value. `producer_name` and `descriptions` are
-  always stored in the entry.
+  an entry references is recorded as a user entry, once: the reference moves
+  to the entry's `metadata_refs_spent` field, so a later producer value of
+  the key is not hidden. The entry's own value is lost, so unsetting that
+  user entry leaves the key unset rather than restoring the lower layer's
+  value. `producer_name` and `descriptions` are always stored in the entry.
   metriken-storage 0.6.0 through 0.15.3 read the merged key as before, but
   their `Layers::read` gives an entry without a referenced value, and its
   `merged()` lacks the key. Those versions, and tools built on them
