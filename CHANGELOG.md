@@ -285,14 +285,35 @@ Requires metriken-storage 0.14.2.
   carries a 174,128 B template goes from 379,254 B of metadata to 174,655 B,
   and a producer that restarts and resends it no longer adds a copy per
   epoch. `Layers::read` and `read_recorder` give each entry its value back,
-  so their output is unchanged; a reference whose key was changed outside
-  `layers::append` is left unresolved, and the next `append` records the
-  change as a user entry, as it does for a value stored in the entry.
-  `producer_name` and `descriptions` are always stored in the entry.
-  metriken-storage 0.6.0 through 0.15.2 read the merged key as before, but
+  so their output is unchanged. A change outside `layers::append` to a key
+  an entry references is recorded as a user entry. The entry's own value is
+  lost, so unsetting that user entry leaves the key unset rather than
+  restoring the lower layer's value. `producer_name` and `descriptions` are
+  always stored in the entry.
+  metriken-storage 0.6.0 through 0.15.3 read the merged key as before, but
   their `Layers::read` gives an entry without a referenced value, and its
-  `merged()` lacks the key; an entry such a version appends that unsets the
-  key leaves the merged key in place until the next `append` by this version.
+  `merged()` lacks the key. Those versions, and tools built on them
+  (rezolus `annotate --undo` among them), can permanently delete a
+  referenced key from a file this version wrote: an entry such a version
+  appends that sets the key to another value loses the referenced value,
+  and so does a caller that acts on such a version's `merged()`, as
+  `annotate --undo` does. The keys affected are those whose value is at
+  least 4 KiB, which a producer's handshake template routinely is. An entry
+  such a version appends that unsets the key leaves the merged key in place
+  until the next `append` by this version.
+
+### metriken-storage 0.15.3
+
+- **Fixed:** in metriken-storage 0.1.0 through 0.15.2 (and the archive
+  writer of metriken-archive 0.2.0 through 0.4.0), a long-running
+  `SourceRecorder` with retention (`evict_before`) whose long tables'
+  occupants come and go grew its memory without bound: it kept every
+  occupant it had seen (its identity string, number and hash-table
+  entries) after retention had dropped the occupant's rows. `evict_before`
+  now forgets the occupants absent since its cutoff. One that returns is
+  numbered afresh and its labels written again, so a reader shows its rows
+  from before and after as two series that differ only in `__occupant__`.
+  Without retention nothing changes.
 
 ### metriken-storage 0.15.2
 
