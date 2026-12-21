@@ -108,7 +108,15 @@ fn snapshot(ts: u64, read: &Read) -> Snapshot {
         counters: read
             .counters
             .iter()
-            .map(|(n, v)| Counter::new(n.to_string(), *v, meta(n)).with_window(window))
+            .map(|(n, v)| {
+                // A name may carry one label: `cpu_cycles/cpu=1`.
+                let (n, label) = n.split_once('/').map_or((*n, None), |(n, l)| (n, Some(l)));
+                let mut m = meta(n);
+                if let Some((k, v)) = label.and_then(|l| l.split_once('=')) {
+                    m.insert(k.to_string(), v.to_string());
+                }
+                Counter::new(n.to_string(), *v, m).with_window(window)
+            })
             .collect(),
         gauges: read
             .gauges
@@ -1067,6 +1075,73 @@ fn a_late_first_row_after_a_restart_is_no_reset() {
         }
         assert_start_and_end_independent(&reader, "rate(cpu_cycles[1m:5s])", &[restart]);
         assert_start_and_end_independent(&reader, "increase(cpu_cycles[1m:5s])", &[restart]);
+    }
+}
+
+/// A source holding two series of the counter, one of which (`cpu="1"`)
+/// has its first row after a restart 3 s or 12 s after the other's: each
+/// series is split at its own first row in the epoch, so the inner points
+/// of `cpu="1"` between the two read the epoch before and are the old
+/// part's, and no reset is read where its new part starts. `rate` and
+/// `irate` stay within the counter's rate (at most 1.6e6/s) and `increase`
+/// within that times the range, for both series, whatever the step.
+#[test]
+fn each_series_of_a_source_is_split_at_its_own_first_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    for late in [3, 12] {
+        let read = move |ts: u64| {
+            let value = |phase: f64| {
+                if ts < restart {
+                    10_000_000_000_000 + varying(ts - BASE, phase)
+                } else {
+                    5_000_000_000_000 + varying(ts - restart, phase)
+                }
+            };
+            let mut counters = vec![("cpu_cycles/cpu=0", value(0.0))];
+            if !(restart - S < ts && ts < restart + late * S) {
+                counters.push(("cpu_cycles/cpu=1", value(1.3)));
+            }
+            Read {
+                counters,
+                gauges: Vec::new(),
+                histograms: Vec::new(),
+                window: MS,
+            }
+        };
+        let reader = archive(
+            dir.path(),
+            &format!("two{late}"),
+            &[spec(
+                &[("host", "a")],
+                &[("e1", at(10, 0, 0)), ("e2", restart)],
+                rows(at(10, 0, 0), at(10, 10, 0), S),
+                read,
+            )],
+        );
+        for (spec, range_s) in [("1m:5s", 60.0), ("90s:20s", 90.0), ("1m:25s", 60.0)] {
+            for (f, limit) in [("rate", 2e6), ("irate", 2e6), ("increase", 2e6 * range_s)] {
+                let query = format!("{f}(cpu_cycles[{spec}])");
+                let all = range(
+                    &reader,
+                    &query,
+                    (at(10, 2, 0), at(10, 9, 0), 1.0),
+                    Path_::PerSeries,
+                );
+                assert_eq!(all.len(), 2, "{query}");
+                for s in &all {
+                    assert!(!s.points.is_empty(), "{query}");
+                    for &(t, v) in &s.points {
+                        assert!(
+                            v.abs() < limit,
+                            "{query} {:?}, first row {late} s late, at {}: {v}",
+                            s.labels.get("cpu"),
+                            (ns(t) - BASE) / S
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
