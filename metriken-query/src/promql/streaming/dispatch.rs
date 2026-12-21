@@ -2718,6 +2718,15 @@ struct InnerOver<'e> {
     counter_values: CounterValues,
 }
 
+/// What [`InnerOver::evaluate`] reads: the source, where each series' first
+/// sample past the end is read and within what span, and the process
+/// groups.
+type InnerSources<'s> = (
+    &'s dyn DataSource,
+    Option<(&'s dyn DataSource, (u64, u64))>,
+    Option<&'s SourceGroups>,
+);
+
 impl InnerOver<'_> {
     /// The inner expression's points from `from` to `to`, read from the
     /// lookback before `from`, over `source` and `groups` (with `next`
@@ -2725,11 +2734,7 @@ impl InnerOver<'_> {
     fn evaluate(
         &self,
         ctx: &Ctx<'_>,
-        (source, next, groups): (
-            &dyn DataSource,
-            Option<(&dyn DataSource, (u64, u64))>,
-            Option<&SourceGroups>,
-        ),
+        (source, next, groups): InnerSources<'_>,
         (from, to): (u64, u64),
     ) -> Result<Vec<InnerSeries>, QueryError> {
         let (lookback, step_ns, counter_values) =
