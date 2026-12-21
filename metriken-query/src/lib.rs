@@ -99,18 +99,28 @@
 //!   either side of the last multiple of `s` are no further apart than `s`,
 //!   or its interval when that is longer), and up to `s` past the end of
 //!   the data there can be a value where `rate(c[r])` has none. At the
-//!   multiples of `s`, over a counter with a sample at each,
-//!   `rate(c[r:s])` is `rate(c[r])`. A reset between two inner points loses
+//!   multiples of `s`, over a counter with a sample at each, when `r` is a
+//!   multiple of `s`, `rate(c[r:s])` is `rate(c[r])`. A reset between two
+//!   inner points loses
 //!   the increase before it, and in `sum(c)` a reset of one series, or a
 //!   series ending, reads as a reset of the sum, as in Prometheus. A
 //!   producer restart (the start of a source's producer epoch after its
 //!   first, for a counter the inner expression reads) is not a reset:
 //!   `rate`, `increase` and `irate` read the inner points on either side of
-//!   it apart, as `rate(c[r])` reads each epoch, the part before it
-//!   answering until the part after has two points, and after it
-//!   `increase` is the rate times `r`; so the restart adds no increase and
-//!   `rate(c[r:s])` stays `rate(c[r])` across it. The restarts are the
-//!   query's, so a series of another source is read apart at them too.
+//!   it apart, as `rate(c[r])` reads each epoch. The split is at the first
+//!   inner point at or after the new epoch's first row of the counter; the
+//!   part before it gives a point for less than `s` past its last inner
+//!   point, as at the end of any data, and the part after from its second
+//!   inner point. `increase` after it sums each part's own increase within
+//!   the window, as `increase(c[r])` sums each epoch's. So the restart adds
+//!   no increase, and `rate(c[r:s])` stays `rate(c[r])` at the multiples of
+//!   `s` when the restart is at one. A series is split only at the restarts
+//!   of the sources it reads, matched by labels: a series of `c` at its own
+//!   source's, one of `sum(c)` or `sum by (host) (c)` at those of every
+//!   source adding to it, so a restart in any of them splits the aggregate.
+//!   Only a counter read directly or aggregated is split; an expression
+//!   that reads a window of it (`max_over_time(c[20s:5s])`) changes after
+//!   the restart and reads as a reset.
 //!   `irate` is the rate between the last two inner points in `(t − r, t]`,
 //!   a decrease a reset. `deriv` is the least-squares slope of the inner
 //!   points in `(t − r, t]`, with no reset handling, across a restart too.

@@ -2329,8 +2329,13 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 ///   inner point. So an instant query at a counter's newest sample has a
 ///   value when an inner point is within a step before it, and a point's
 ///   value does not depend on where the query starts or ends. At the
-///   multiples of `step`, over a counter with a sample at each, they equal
-///   the selector's `rate(c[range])`.
+///   multiples of `step`, over a counter with a sample at each, when
+///   `range` is a multiple of `step`, they equal the selector's
+///   `rate(c[range])`. Across a producer restart of a source the series
+///   reads ([`series_epochs`]), each epoch's inner points are a counter of
+///   their own, from the first at or after the epoch's first row
+///   ([`epoch_runs`]), and `increase` sums each one's increase within the
+///   window.
 /// - `irate` is the rate between the last two inner points in
 ///   `(t − range, t]`, a decrease a reset ([`ValuesIrate`]).
 /// - `deriv` is the least-squares slope of the inner points in
@@ -2951,7 +2956,8 @@ fn epoch_runs(timestamps: &[u64], (i, j): (usize, usize), epochs: &[u64]) -> Vec
 /// before it: at its second point, the first at which it has a value of
 /// its own, or a step past its first when it has one (`next`, the series'
 /// first inner point past the grid, standing in for a run that ends the
-/// series). The run before answers the query's points before it.
+/// series). The run before answers the query's points before it, for less
+/// than a step past its last point.
 fn epoch_switch(
     timestamps: &[u64],
     (a, b): (usize, usize),
@@ -3095,8 +3101,8 @@ impl PartIncrease {
 /// producer restart follows it), a point after the last inner point and
 /// before `hold_end` holds the value at it, the rate over
 /// `[last − range, last]`; from `hold_end` there is none. That is a step
-/// past the last inner point at the end of the data, and where the part
-/// after a restart takes over ([`epoch_switch`]) at a restart.
+/// past the last inner point, or where the part after a restart takes over
+/// ([`epoch_switch`]) if that is sooner.
 /// Without `hold_end`, the last point is the series' first inner point past the
 /// grid's end; the right edge reads it and no query point is after it. This
 /// only skips computing the held value. The selector's producer's own hold

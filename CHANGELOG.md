@@ -69,13 +69,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Prometheus does: a decrease between two points is a counter reset, with
   the later point as the increase, and the values are interpolated to the
   window's edges, with no extrapolation. So at the multiples of 5 s,
-  `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`.
+  `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`
+  (when the range is a multiple of the step).
   A reset between two inner points loses the increase before it, and in
   `sum(c)` a reset of one series, or a series ending, reads as a reset of
   the sum, as in Prometheus. A producer restart is not a reset: `rate`,
   `increase` and `irate` read the inner points on either side of it
-  apart, as `rate(c[range])` reads each producer epoch, so the restart
-  adds no increase and `rate(c[1m:5s])` stays `rate(c[1m])` across it.
+  apart, from the new epoch's first row, as `rate(c[range])` reads each
+  producer epoch, and `increase` sums each side's increase within the
+  window, so the restart adds no increase and `rate(c[r:s])` stays
+  `rate(c[r])` at the multiples of `s` when the restart is at one. A
+  series is split only at the restarts of the sources it reads; an
+  aggregate such as `sum(c)` at the restarts of every source adding to
+  it. Only a counter read directly or aggregated is split; an expression
+  that reads a window of it (`max_over_time(c[20s:5s])`) changes after
+  the restart and reads as a reset.
   `irate` is the rate between the last two points in `(t − range, t]`.
   `deriv` is the least-squares slope of the inner points in
   `(t − range, t]`, with no reset handling. The points carry no band and
