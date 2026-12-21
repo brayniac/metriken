@@ -78,12 +78,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apart, from the new epoch's first row, as `rate(c[range])` reads each
   producer epoch, and `increase` sums each side's increase within the
   window, so the restart adds no increase and `rate(c[r:s])` stays
-  `rate(c[r])` at the multiples of `s` when the restart is at one. A
-  series is split only at the restarts of the sources it reads; an
-  aggregate such as `sum(c)` at the restarts of every source adding to
-  it. Only a counter read directly or aggregated is split; an expression
-  that reads a window of it (`max_over_time(c[20s:5s])`) changes after
-  the restart and reads as a reset.
+  `rate(c[r])` at the multiples of `s` when the restart is at one. Each
+  part's increase runs from its first inner point to its last, so the
+  increase between the last inner point before a restart and the old
+  epoch's last row is not counted: `increase(c[r:s])` can be less than
+  `increase(c[r])` by up to one step's increase. With an inner point at
+  each sample, the two agree. A series is split only at the restarts of
+  the sources whose series feed it, whatever its labels: `sum(c)` at every
+  source's, `sum by (zone) (c)` at those of the sources in its zone, and a
+  series `label_replace` renamed at its source's. The split removes the
+  reset only where each inner point reads the counter's current epoch
+  (the counter, an aggregate of it, or `rate` of it). An expression whose
+  window reaches back past the restart (`max_over_time(c[20s:5s])`)
+  carries the old epoch's values past the split and reads as a reset.
   `irate` is the rate between the last two points in `(t − range, t]`.
   `deriv` is the least-squares slope of the inner points in
   `(t − range, t]`, with no reset handling. The points carry no band and

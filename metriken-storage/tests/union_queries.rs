@@ -1035,7 +1035,7 @@ fn a_restart_inside_a_subquery_leaves_a_point_where_it_was() {
 /// new one's, and no reset is read where the new part starts. `rate` and
 /// `irate` stay within the counter's rate (at most 1.6e6/s) and `increase`
 /// within that times the range, with the first row 3 s and 12 s late,
-/// whatever the step. A first row read as the reset was 5e11/s.
+/// whatever the step.
 #[test]
 fn a_late_first_row_after_a_restart_is_no_reset() {
     let dir = tempfile::tempdir().unwrap();
@@ -1072,8 +1072,7 @@ fn a_late_first_row_after_a_restart_is_no_reset() {
 
 /// One source restarting and another running on: the other's series of
 /// `rate`, `increase` and `irate` of a subquery are what they are with it
-/// alone in the archive, exactly, whether the query selects it or not. A
-/// query-wide restart split the other's series too (34.5% off).
+/// alone in the archive, exactly, whether the query selects it or not.
 #[test]
 fn a_restart_in_one_source_leaves_anothers_series_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -1104,6 +1103,77 @@ fn a_restart_in_one_source_leaves_anothers_series_alone() {
                 assert_eq!(got, &want.points, "{query}");
             }
         }
+    }
+}
+
+/// One source restarting (host a, 10:05) and two running on (b and c),
+/// with the inner expression rewriting labels: a series of `rate`,
+/// `increase` or `irate` of a subquery is split at the restarts of the
+/// sources whose series feed it, whatever its labels. `host="h-a"`, which
+/// `label_replace` renamed from a, is split at a's restart, as `host="a"`
+/// is with a alone in the archive; and the `k="b"` of `sum by (k)` over a
+/// label `label_replace` adds is not split there, as with b and c alone.
+#[test]
+fn a_restart_splits_the_series_its_source_feeds_whatever_their_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let a = || varying_spec("a", 0.0, &[restart], None);
+    let b = || varying_spec("b", 1.3, &[], None);
+    let c = || varying_spec("c", 2.1, &[], None);
+    let all = archive(dir.path(), "abc", &[a(), b(), c()]);
+    let only_a = archive(dir.path(), "a", &[a()]);
+    let only_bc = archive(dir.path(), "bc", &[b(), c()]);
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    let find = |series: Vec<Series>, key: &str, value: &str, query: &str| {
+        series
+            .into_iter()
+            .find(|s| s.labels.get(key).map(String::as_str) == Some(value))
+            .unwrap_or_else(|| panic!("{query}: no {key}={value}"))
+            .points
+    };
+    for spec in RESTART_SPECS {
+        for f in ["rate", "increase", "irate"] {
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let renamed = format!(
+                    "{f}(label_replace(cpu_cycles, \"host\", \"h-$1\", \"host\", \"(.*)\")[{spec}])"
+                );
+                let want = one_series(&only_a, &format!("{f}(cpu_cycles[{spec}])"), window);
+                let got = find(range(&all, &renamed, window, path), "host", "h-a", &renamed);
+                assert_eq!(got, want.points, "{renamed} ({path:?})");
+
+                let by = format!(
+                    "{f}(sum by (k) (label_replace(cpu_cycles, \"k\", \"$1\", \"host\", \"(.*)\"))[{spec}])"
+                );
+                let want = find(range(&only_bc, &by, window, path), "k", "b", &by);
+                let got = find(range(&all, &by, window, path), "k", "b", &by);
+                assert_eq!(got, want, "{by} ({path:?})");
+            }
+        }
+    }
+}
+
+/// `increase` of a subquery after a restart counts each epoch's part from
+/// its first inner point to its last, so the increase between the last
+/// inner point before the restart and the old epoch's last row is not
+/// counted. On the restart fixture (1000/s, restarting at 10:05), at
+/// 10:05:05 `increase(cpu_cycles[1m:5s])` is 55000: 50000 from 10:04:05 to
+/// 10:04:55 and 5000 from 10:05 to 10:05:05. With an inner point at each
+/// row (`[1m:1s]`) it is 59000, as `increase(cpu_cycles[1m])` is.
+#[test]
+fn increase_of_a_subquery_after_a_restart_counts_from_inner_point_to_inner_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, restart) = restart_fixture(dir.path());
+    let t = restart + 5 * S;
+    let window = (t, t, 1.0);
+    for (query, want) in [
+        ("increase(cpu_cycles[1m:5s])", 55000.0),
+        ("increase(cpu_cycles[1m:1s])", 59000.0),
+        ("increase(cpu_cycles[1m])", 59000.0),
+    ] {
+        let s = one_series(&reader, query, window);
+        assert_eq!(s.points.len(), 1, "{query}");
+        let got = s.points[0].1;
+        assert!((got - want).abs() < 1e-6, "{query}: {got}");
     }
 }
 
@@ -1147,11 +1217,10 @@ fn increase_of_a_subquery_across_a_restart_sums_each_epochs_part() {
 /// `irate` of a subquery, at an instant query whose inner points end
 /// before a restart, does not take the next epoch's first inner point past
 /// them for the data going on, so it gives what a range query gives there:
-/// nothing from a step past the last inner point. With a gap of 50 s
-/// spanning the restart (rows from 10:04:35 to 10:05:25 missing), an
-/// instant at 10:04:40 had the old epoch's value, which a range has not. So
-/// too for an epoch of one row between two restarts (10:05 and 10:05:30, no
-/// rows between).
+/// nothing from a step past the last inner point. So with a gap of 50 s
+/// spanning the restart (rows from 10:04:35 to 10:05:25 missing), and with
+/// an epoch of one row between two restarts (10:05 and 10:05:30, no rows
+/// between).
 #[test]
 fn irate_of_a_subquery_does_not_look_ahead_into_a_later_epoch() {
     let dir = tempfile::tempdir().unwrap();

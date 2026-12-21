@@ -2430,66 +2430,16 @@ where
     } else {
         CounterValues::Unheld
     };
+    let over = InnerOver {
+        expr: &sq.expr,
+        lookback,
+        step_ns,
+        counter_values,
+    };
     // The inner expression's points from `from` to `to`, read from the
     // lookback before `from`.
     let evaluate = |from: u64, to: u64| -> Result<Vec<InnerSeries>, QueryError> {
-        if from > to {
-            return Ok(Vec::new());
-        }
-        let inner = Ctx {
-            source: ctx.source,
-            next_source: ctx.next_source,
-            groups: ctx.groups,
-            start_ns: from.saturating_sub(lookback),
-            end_ns: to,
-            step_ns,
-            rate_mode: RateMode::Grid,
-            eval_timestamps: None,
-            per_series_rates: ctx.per_series_rates,
-            recording_keys: ctx.recording_keys.clone(),
-            raw_hold_ns: 0,
-            raw_depth: ctx.raw_depth,
-            instant: false,
-            counter_values,
-        };
-        let built = build(&inner, &sq.expr)?;
-        let points = match built {
-            Built::Series { series, .. } => series
-                .into_iter()
-                .map(|ls| {
-                    let (mut ts, mut vs, mut fs) = (Vec::new(), Vec::new(), Vec::new());
-                    for p in ls.iter.filter(|p| !p.timing && p.t >= from) {
-                        ts.push(p.t);
-                        vs.push(p.v);
-                        fs.push(p.interpolated);
-                    }
-                    (ls.labels, ts, vs, fs)
-                })
-                .collect(),
-            Built::Materialized { result, name } => materialized_to_series(result)
-                .into_iter()
-                .map(|ls| {
-                    let labels = ls.labels;
-                    let rows: Vec<(u64, f64)> = ls.iter.map(|p| (p.t, p.v)).collect();
-                    let lone = (ctx
-                        .source
-                        .histogram_interval(&name)
-                        .max(ctx.source.interval())
-                        .max(0.0)
-                        * 1e9) as u64;
-                    let first = from.div_ceil(step_ns).saturating_mul(step_ns);
-                    let (ts, vs) = on_grid(&rows, first, to, step_ns, lone);
-                    let fs = vec![false; ts.len()];
-                    (labels, ts, vs, fs)
-                })
-                .collect(),
-            Built::Scalar(_) | Built::ScalarAt(_) => {
-                return Err(QueryError::Unsupported(
-                    "a subquery of a scalar is not supported".to_string(),
-                ))
-            }
-        };
-        Ok(points)
+        over.evaluate(ctx, (ctx.source, ctx.next_source, ctx.groups), (from, to))
     };
     let series = evaluate(inner_start, inner_end)?;
     // The longest gap between two inner points of a series that is not the
@@ -2514,11 +2464,12 @@ where
     let epochs = match (agg, call.func.name) {
         (None, "rate" | "increase" | "irate") => epoch_starts(
             ctx,
-            &sq.expr,
+            &over,
             (
                 inner_start.saturating_sub(lookback),
                 inner_end.saturating_add(gap_ns).saturating_add(step_ns),
             ),
+            gap_ns,
         ),
         _ => Vec::new(),
     };
@@ -2757,6 +2708,91 @@ where
     })
 }
 
+/// What a subquery's inner expression is evaluated with: the expression,
+/// the lookback read before its first point, its step, and how a bare
+/// counter in it is read.
+struct InnerOver<'e> {
+    expr: &'e Expr,
+    lookback: u64,
+    step_ns: u64,
+    counter_values: CounterValues,
+}
+
+impl InnerOver<'_> {
+    /// The inner expression's points from `from` to `to`, read from the
+    /// lookback before `from`, over `source` and `groups` (with `next`
+    /// where each series' first sample past the end is read).
+    fn evaluate(
+        &self,
+        ctx: &Ctx<'_>,
+        (source, next, groups): (
+            &dyn DataSource,
+            Option<(&dyn DataSource, (u64, u64))>,
+            Option<&SourceGroups>,
+        ),
+        (from, to): (u64, u64),
+    ) -> Result<Vec<InnerSeries>, QueryError> {
+        let (lookback, step_ns, counter_values) =
+            (self.lookback, self.step_ns, self.counter_values);
+        if from > to {
+            return Ok(Vec::new());
+        }
+        let inner = Ctx {
+            source,
+            next_source: next,
+            groups,
+            start_ns: from.saturating_sub(lookback),
+            end_ns: to,
+            step_ns,
+            rate_mode: RateMode::Grid,
+            eval_timestamps: None,
+            per_series_rates: ctx.per_series_rates,
+            recording_keys: ctx.recording_keys.clone(),
+            raw_hold_ns: 0,
+            raw_depth: ctx.raw_depth,
+            instant: false,
+            counter_values,
+        };
+        let built = build(&inner, self.expr)?;
+        let points = match built {
+            Built::Series { series, .. } => series
+                .into_iter()
+                .map(|ls| {
+                    let (mut ts, mut vs, mut fs) = (Vec::new(), Vec::new(), Vec::new());
+                    for p in ls.iter.filter(|p| !p.timing && p.t >= from) {
+                        ts.push(p.t);
+                        vs.push(p.v);
+                        fs.push(p.interpolated);
+                    }
+                    (ls.labels, ts, vs, fs)
+                })
+                .collect(),
+            Built::Materialized { result, name } => materialized_to_series(result)
+                .into_iter()
+                .map(|ls| {
+                    let labels = ls.labels;
+                    let rows: Vec<(u64, f64)> = ls.iter.map(|p| (p.t, p.v)).collect();
+                    let lone = (source
+                        .histogram_interval(&name)
+                        .max(source.interval())
+                        .max(0.0)
+                        * 1e9) as u64;
+                    let first = from.div_ceil(step_ns).saturating_mul(step_ns);
+                    let (ts, vs) = on_grid(&rows, first, to, step_ns, lone);
+                    let fs = vec![false; ts.len()];
+                    (labels, ts, vs, fs)
+                })
+                .collect(),
+            Built::Scalar(_) | Built::ScalarAt(_) => {
+                return Err(QueryError::Unsupported(
+                    "a subquery of a scalar is not supported".to_string(),
+                ))
+            }
+        };
+        Ok(points)
+    }
+}
+
 /// One inner point: its time, value and interpolated flag.
 type InnerPoint = (u64, f64, bool);
 
@@ -2840,23 +2876,57 @@ fn runs(timestamps: &[u64], gap_ns: u64) -> Vec<(usize, usize)> {
 }
 
 /// One producer epoch after a source's first, of a counter an inner
-/// expression names: each series of it the epoch's member holds, and that
-/// series' first row in the epoch.
-type EpochRows = Vec<(crate::labels::Labels, u64)>;
+/// expression names ([`epoch_starts`]).
+struct Restart {
+    /// Each series of the counters the epoch's member holds, and its first
+    /// row in the epoch.
+    rows: Vec<(crate::labels::Labels, u64)>,
+    /// The labels of the inner series the source contributes to: those the
+    /// inner expression gives over the source's members alone, at the
+    /// inner points from the epoch's first row. `None` when that evaluation
+    /// fails.
+    fed: Option<std::collections::HashSet<crate::labels::Labels>>,
+}
 
 /// The producer epochs after a source's first, over the members of the
-/// query's process groups that hold a counter `expr` names and whose rows
-/// reach `[from, to]`: for each, the series it holds of those counters and
-/// each one's first row from the epoch's start to `to`. `rate`, `irate` and
-/// `increase` of a subquery read the inner points of a series on either
-/// side of a restart of a source contributing to it apart
-/// ([`series_epochs`], [`epoch_runs`]), as the selector reads each epoch as
-/// a member of its own: a restart adds no increase.
-fn epoch_starts(ctx: &Ctx<'_>, expr: &Expr, (from, to): (u64, u64)) -> Vec<EpochRows> {
+/// query's process groups that hold a counter the inner expression names
+/// and whose first row in the epoch is in `(from, to]`: for each, the
+/// series it holds of those counters with each one's first row, and the
+/// inner series the source contributes to. `rate`, `irate` and `increase`
+/// of a subquery read the inner points of a series on either side of a
+/// restart of a source contributing to it apart ([`series_epochs`],
+/// [`epoch_runs`]), as the selector reads each epoch as a member of its
+/// own: a restart adds no increase.
+///
+/// An epoch with a row at or before `from` (`from` at or before the first
+/// inner point) takes effect before every inner point, so it splits
+/// nothing and is left out; whether it has one is read from the epoch's
+/// start in widening spans, so an epoch that started long before the query
+/// is not read to its end. An epoch's rows are then read from `from`, and
+/// the inner expression is evaluated once over the source's members alone,
+/// for `gap_ns` from the first multiple of the step at or after the
+/// epoch's first row (and the lookback before it).
+fn epoch_starts(
+    ctx: &Ctx<'_>,
+    over: &InnerOver<'_>,
+    (from, to): (u64, u64),
+    gap_ns: u64,
+) -> Vec<Restart> {
     let Some(groups) = ctx.groups else {
         return Vec::new();
     };
-    let names = metric_names(expr);
+    let names = metric_names(over.expr);
+    let filter = crate::labels::Labels::default();
+    // Whether `m` holds a row of one of `names` in `[lo, until]`.
+    let any_row = |m: &per_source::Member, lo: u64, until: u64| {
+        names.iter().any(|name| {
+            m.raw.counters(name, &filter, lo, until).is_some_and(|c| {
+                c.series
+                    .iter()
+                    .any(|s| s.timestamps.iter().any(|t| (lo..=until).contains(t)))
+            })
+        })
+    };
     let mut out = Vec::new();
     for part in &groups.parts {
         let per_source::Part::Group(members) = part else {
@@ -2877,47 +2947,112 @@ fn epoch_starts(ctx: &Ctx<'_>, expr: &Expr, (from, to): (u64, u64)) -> Vec<Epoch
             if !later || m.lo > to || m.hi < from {
                 continue;
             }
-            let mut rows: EpochRows = Vec::new();
-            let filter = crate::labels::Labels::default();
+            // A row at or before `from`: read from the epoch's start, a
+            // step (at least a second) at first, four times wider each
+            // time, up to `from`.
+            if m.lo <= from {
+                let until = from.min(m.hi);
+                let mut span = over.step_ns.max(1_000_000_000);
+                let found = loop {
+                    let end = m.lo.saturating_add(span).min(until);
+                    if any_row(m, m.lo, end) {
+                        break true;
+                    }
+                    if end >= until {
+                        break false;
+                    }
+                    span = span.saturating_mul(4);
+                };
+                if found {
+                    continue;
+                }
+            }
+            let mut rows = Vec::new();
             for name in &names {
-                let Some(counters) = m.raw.counters(name, &filter, m.lo, m.hi.min(to)) else {
+                let read_from = m.lo.max(from);
+                let Some(counters) = m.raw.counters(name, &filter, read_from, m.hi.min(to)) else {
                     continue;
                 };
                 for c in counters.series {
-                    if let Some(first) = c.timestamps.iter().copied().find(|t| *t >= m.lo) {
+                    if let Some(first) = c.timestamps.iter().copied().find(|t| *t >= read_from) {
                         rows.push((c.labels, first));
                     }
                 }
             }
-            if !rows.is_empty() {
-                out.push(rows);
-            }
+            let Some(first) = rows.iter().map(|(_, t)| *t).min() else {
+                continue;
+            };
+            // The source's members alone, read without recording their rows
+            // for the conflicts the query reports.
+            let alone = SourceGroups {
+                parts: vec![per_source::Part::Group(
+                    members
+                        .iter()
+                        .filter(|o| o.same_source(m))
+                        .map(|o| per_source::Member {
+                            source: o.raw.clone(),
+                            ..o.clone()
+                        })
+                        .collect(),
+                )],
+                conflicts: Default::default(),
+            };
+            let at = first.div_ceil(over.step_ns).saturating_mul(over.step_ns);
+            let fed = over
+                .evaluate(
+                    ctx,
+                    (m.raw.as_ref(), None, Some(&alone)),
+                    (at, at.saturating_add(gap_ns)),
+                )
+                .ok()
+                .map(|series| {
+                    series
+                        .into_iter()
+                        .filter(|(_, ts, ..)| !ts.is_empty())
+                        .map(|(labels, ..)| labels)
+                        .collect()
+                });
+            out.push(Restart { rows, fed });
         }
     }
     out
 }
 
 /// Where the restarts of the sources contributing to an inner series
-/// labelled `labels` take effect, in order: for each epoch of
-/// [`epoch_starts`] holding a series whose labels agree with `labels` on
-/// every label both carry (so a series of the inner expression `c` takes
-/// its own source's restarts, and one of `sum(c)` or `sum by (host) (c)`
-/// those of every source adding to it), the first row of those series in
-/// the epoch.
-fn series_epochs(epochs: &[EpochRows], labels: &crate::labels::Labels) -> Vec<u64> {
+/// labelled `labels` take effect, in order: for each restart of
+/// [`epoch_starts`] whose source contributes to the series (the inner
+/// expression over that source alone gives a series of these labels), the
+/// first row in the epoch of the counter series that agree with `labels`
+/// on every label both carry, or of every one when none does (a label
+/// `label_replace` rewrote). So a series of `c` takes its own source's
+/// restarts, one of `sum(c)` those of every source, and one of
+/// `sum by (k) (label_replace(c, "k", ...))` those of the sources whose
+/// series it sums, whatever the labels. When the evaluation over the
+/// source alone failed, the source contributes to the series whose labels
+/// agree with one of its counter series'.
+fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u64> {
     let agrees = |held: &crate::labels::Labels| {
         labels
             .inner
             .iter()
             .all(|(k, v)| k == "__name__" || held.inner.get(k).is_none_or(|h| h == v))
     };
-    let mut out: Vec<u64> = epochs
+    let mut out: Vec<u64> = restarts
         .iter()
-        .filter_map(|rows| {
-            rows.iter()
+        .filter_map(|r| {
+            let agreeing = r
+                .rows
+                .iter()
                 .filter(|(held, _)| agrees(held))
                 .map(|(_, first)| *first)
-                .min()
+                .min();
+            match &r.fed {
+                Some(fed) if fed.contains(labels) => {
+                    agreeing.or_else(|| r.rows.iter().map(|(_, first)| *first).min())
+                }
+                Some(_) => None,
+                None => agreeing,
+            }
         })
         .collect();
     out.sort_unstable();
