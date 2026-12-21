@@ -266,7 +266,8 @@ impl Entry {
 /// rebuilt from the entries. One deserialized by other means has an empty
 /// cache, or, from a file written by metriken-storage 0.15.1 or earlier, the
 /// cache that file stored, and its entries lack the values held by reference
-/// ([`REFS_FIELD`]); read through [`Layers::read`] or [`read_recorder`].
+/// ([`REFS_FIELD`], [`SPENT_REFS_FIELD`]); read through [`Layers::read`] or
+/// [`read_recorder`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LayerDoc {
@@ -623,8 +624,8 @@ pub fn value_digest(value: &str) -> String {
     format!("xxh3-128:{hash:032x}")
 }
 
-/// Give each entry of `doc` the values its references ([`REFS_FIELD`]) stand
-/// for: the source's `metadata` value of the key, when its digest is the one
+/// Give each entry of `doc` the values its references ([`REFS_FIELD`] and
+/// [`SPENT_REFS_FIELD`]) stand for: the source's `metadata` value of the key, when its digest is the one
 /// recorded. A reference whose key is absent or holds another value (changed
 /// by a write that did not go through [`append`], or by a writer that does not
 /// read references) is left in `extra` unresolved, and the entry folds as not
