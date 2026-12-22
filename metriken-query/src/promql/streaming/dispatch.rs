@@ -2956,7 +2956,8 @@ fn epoch_starts(
     };
     // Each restart: its process group's index among the parts, its rows,
     // and its first inner point.
-    let mut found: Vec<(usize, Vec<(crate::labels::Labels, u64)>, u64)> = Vec::new();
+    type Found = (usize, Vec<(crate::labels::Labels, u64)>, u64);
+    let mut found: Vec<Found> = Vec::new();
     for (index, part) in groups.parts.iter().enumerate() {
         let per_source::Part::Group(members) = part else {
             continue;
