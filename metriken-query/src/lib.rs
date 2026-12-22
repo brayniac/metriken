@@ -103,11 +103,10 @@
 //!   multiple of `s`, `rate(c[r:s])` is `rate(c[r])`. A reset between two
 //!   inner points loses the increase before it, and in `sum(c)` a reset of
 //!   one series, or a series ending, reads as a reset of the sum, as in
-//!   Prometheus. A
-//!   producer restart (the start of a source's producer epoch after its
-//!   first, for a counter the inner expression reads) is not a reset:
-//!   `rate`, `increase` and `irate` read the inner points on either side of
-//!   it apart, as `rate(c[r])` reads each epoch. The split is at the first
+//!   Prometheus. A producer restart (the start of a source's producer
+//!   epoch after its first, for a counter the inner expression reads) is
+//!   not a reset: `rate`, `increase` and `irate` read the inner points on
+//!   either side of it apart, as `rate(c[r])` reads each epoch. The split is at the first
 //!   inner point at or after the new epoch's first row of the counter; the
 //!   part before it gives a point for less than `s` past its last inner
 //!   point, as at the end of any data, and the part after from its second
@@ -120,12 +119,19 @@
 //!   `increase(c[r:s])` can be less than `increase(c[r])` by up to one
 //!   step's increase. With an inner point at each sample, the two agree. A
 //!   series is split only at the restarts of the sources whose series feed
-//!   it, whatever its labels: the inner expression is evaluated over each
-//!   restarting source alone, and the series it gives there are that
-//!   source's. So a series of `c` is split at its own source's restarts, one
-//!   of `sum(c)` at every source's, one of `sum by (zone) (c)` at those of
-//!   the sources in its zone, and one `label_replace` renamed at its
-//!   source's. The split removes the reset only where each inner point
+//!   it, whatever its labels. A source feeds a series when leaving out its
+//!   producer's sources changes the series' inner points within the range
+//!   (rounded up to whole steps) either side of the restart, or removes the
+//!   series: the inner expression is evaluated once more without each
+//!   restarting producer, a metric only that producer holds giving no
+//!   series there. So a
+//!   series of `c` is split at its own source's restarts, one of `sum(c)`
+//!   at every source's, one of `sum by (zone) (c)` at those of the sources
+//!   in its zone, one of `sum(c{k="a"}) + sum(c{k="b"})` at a's and b's,
+//!   one of `c and on() d` at its `c`'s source's, one of `x or y` at those
+//!   of the side it is taken from, and one `label_replace` renamed at its
+//!   source's. Where that evaluation fails, every series is split at the
+//!   source's restarts. The split removes the reset only where each inner point
 //!   reads the counter's current epoch (the counter, an aggregate of it, or
 //!   `rate` of it). An expression whose window reaches back past the
 //!   restart (`max_over_time(c[20s:5s])`) carries the old epoch's values

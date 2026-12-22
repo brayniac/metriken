@@ -151,6 +151,15 @@ pub(crate) struct SourceGroups {
     /// The rows the query reads of its groups' sources, and the conflicts
     /// found in them (S4).
     pub conflicts: Arc<super::conflicts::Conflicts>,
+    /// Each of `parts` as the query's source reads it (a source, or the
+    /// group's sources combined), in the same order.
+    pub wholes: Vec<Arc<dyn DataSource>>,
+    /// Whether a leaf no part holds as the kind it reads (a bare counter
+    /// inside a subquery) reads `wholes` one by one rather than the query's
+    /// source: so `parts` can leave a process group out, which a subquery's
+    /// `rate` evaluates its inner expression without to tell which series
+    /// the process feeds.
+    pub partial: bool,
 }
 
 /// What [`SourceGroups::wrapped`] reads each source through.
@@ -180,6 +189,8 @@ impl SourceGroups {
         Self {
             parts,
             conflicts: Arc::clone(&self.conflicts),
+            wholes: self.wholes.iter().map(wrap).collect(),
+            partial: self.partial,
         }
     }
 }

@@ -1227,6 +1227,119 @@ fn a_restart_splits_the_series_its_source_feeds_whatever_their_labels() {
     }
 }
 
+/// One source restarting (host a, 10:05) and two running on (b and c),
+/// with an inner expression joining series of several sources: a series
+/// is split at the restarts of the sources whose leaving out changes it.
+/// `sum(a) + sum(b)`, and `a + on() group_left b`, are split at a's
+/// restart, as `sum(cpu_cycles{host=~"a|b"})`, which takes the same values,
+/// is. Of `cpu_cycles and on() cpu_cycles{host="b"}`, `host="a"` is split
+/// at a's restart, as with a alone in the archive, and `host="b"` is not.
+/// `sum(b) or sum(cpu_cycles)` takes its series from `sum(b)`, so it is not
+/// split at a's restart, though `sum(cpu_cycles)` is fed by a.
+#[test]
+fn a_restart_splits_a_series_joined_from_several_sources_by_what_feeds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let a = || varying_spec("a", 0.0, &[restart], None);
+    let b = || varying_spec("b", 1.3, &[], None);
+    let c = || varying_spec("c", 2.1, &[], None);
+    let all = archive(dir.path(), "abc", &[a(), b(), c()]);
+    let only_a = archive(dir.path(), "a", &[a()]);
+    let only_bc = archive(dir.path(), "bc", &[b(), c()]);
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    let find = |series: Vec<Series>, value: &str, query: &str| {
+        series
+            .into_iter()
+            .find(|s| s.labels.get("host").map(String::as_str) == Some(value))
+            .unwrap_or_else(|| panic!("{query}: no host={value}"))
+            .points
+    };
+    for spec in RESTART_SPECS {
+        for f in ["rate", "increase", "irate"] {
+            let want = one_series(
+                &all,
+                &format!("{f}(sum(cpu_cycles{{host=~\"a|b\"}})[{spec}])"),
+                window,
+            );
+            for joined in [
+                format!("{f}((sum(cpu_cycles{{host=\"a\"}}) + sum(cpu_cycles{{host=\"b\"}}))[{spec}])"),
+                format!(
+                    "{f}((cpu_cycles{{host=\"a\"}} + on() group_left cpu_cycles{{host=\"b\"}})[{spec}])"
+                ),
+            ] {
+                let got = one_series(&all, &joined, window);
+                assert_eq!(got.points, want.points, "{joined}");
+            }
+
+            let or = format!("{f}((sum(cpu_cycles{{host=\"b\"}}) or sum(cpu_cycles))[{spec}])");
+            let want = one_series(
+                &all,
+                &format!("{f}(sum(cpu_cycles{{host=\"b\"}})[{spec}])"),
+                window,
+            );
+            assert_eq!(one_series(&all, &or, window).points, want.points, "{or}");
+
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let and = format!("{f}((cpu_cycles and on() cpu_cycles{{host=\"b\"}})[{spec}])");
+                let got = range(&all, &and, window, path);
+                let want = one_series(&only_a, &format!("{f}(cpu_cycles[{spec}])"), window);
+                assert_eq!(
+                    find(got.clone(), "a", &and),
+                    want.points,
+                    "{and} ({path:?})"
+                );
+                let want = one_series(
+                    &only_bc,
+                    &format!("{f}(cpu_cycles{{host=\"b\"}}[{spec}])"),
+                    window,
+                );
+                assert_eq!(find(got, "b", &and), want.points, "{and} ({path:?})");
+            }
+        }
+    }
+}
+
+/// A restart is read apart when the inner expression names a metric the
+/// restarting source does not hold: `host="h-a"`, which `label_replace`
+/// renamed from a (restarting at 10:05), is split at a's restart beside a
+/// gauge `gr` only b holds, `unless` or `or` it, as `host="a"` is with a
+/// alone in the archive.
+#[test]
+fn a_restart_is_read_apart_beside_a_metric_only_another_source_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let a = || varying_spec("a", 0.0, &[restart], None);
+    let mut b = varying_spec("b", 1.3, &[], None);
+    let read = b.read;
+    b.read = Box::new(move |ts| {
+        let mut r = read(ts);
+        r.gauges.push(("gr", 1));
+        r
+    });
+    let ab = archive(dir.path(), "ab", &[a(), b]);
+    let only_a = archive(dir.path(), "a", &[a()]);
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    let renamed = "label_replace(cpu_cycles, \"host\", \"h-$1\", \"host\", \"(.*)\")";
+    for spec in RESTART_SPECS {
+        for f in ["rate", "increase", "irate"] {
+            let want = one_series(&only_a, &format!("{f}(cpu_cycles[{spec}])"), window);
+            for inner in [
+                format!("({renamed} unless on() gr{{host=\"zz\"}})"),
+                format!("({renamed} or gr{{host=\"zz\"}})"),
+            ] {
+                let query = format!("{f}({inner}[{spec}])");
+                for path in [Path_::Batched, Path_::PerSeries] {
+                    let got = range(&ab, &query, window, path)
+                        .into_iter()
+                        .find(|s| s.labels.get("host").map(String::as_str) == Some("h-a"))
+                        .unwrap_or_else(|| panic!("{query}: no host=h-a"));
+                    assert_eq!(got.points, want.points, "{query} ({path:?})");
+                }
+            }
+        }
+    }
+}
+
 /// `increase` of a subquery after a restart counts each epoch's part from
 /// its first inner point to its last, so the increase between the last
 /// inner point before the restart and the old epoch's last row is not
@@ -1292,10 +1405,10 @@ fn increase_of_a_subquery_across_a_restart_sums_each_epochs_part() {
 /// `irate` of a subquery, at an instant query whose inner points end
 /// before a restart, does not take the next epoch's first inner point past
 /// them for the data going on, so it gives what a range query gives there:
-/// nothing from a step past the last inner point. So with a gap of 50 s
-/// spanning the restart (rows from 10:04:35 to 10:05:25 missing), and with
-/// an epoch of one row between two restarts (10:05 and 10:05:30, no rows
-/// between).
+/// nothing from a step past the last inner point. This holds with a gap of
+/// 50 s spanning the restart (rows from 10:04:35 to 10:05:25 missing) and
+/// with an epoch of one row between two restarts (10:05 and 10:05:30, no
+/// rows between).
 #[test]
 fn irate_of_a_subquery_does_not_look_ahead_into_a_later_epoch() {
     let dir = tempfile::tempdir().unwrap();

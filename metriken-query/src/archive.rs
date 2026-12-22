@@ -694,6 +694,7 @@ fn reached(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
             }
         }
     }
+    let wholes = children.clone();
     let source: Arc<dyn DataSource> = match children.len() {
         1 => children.pop().expect("one"),
         _ => Arc::new(RecordingsSource::new(children)),
@@ -703,6 +704,8 @@ fn reached(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
         SourceGroups {
             parts: ordered,
             conflicts,
+            wholes,
+            partial: false,
         },
     ))
 }
