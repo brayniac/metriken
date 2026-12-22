@@ -674,10 +674,13 @@ fn reached(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
     }
     let mut children: Vec<Arc<dyn DataSource>> = Vec::with_capacity(parts.len());
     let mut ordered: Vec<Part> = Vec::with_capacity(parts.len());
+    // Each part read whole without recording rows for the conflicts.
+    let mut wholes: Vec<Arc<dyn DataSource>> = Vec::with_capacity(parts.len());
     for part in parts {
         match part {
             Ok(source) => {
                 children.push(Arc::clone(&source));
+                wholes.push(Arc::clone(&source));
                 ordered.push(Part::Single(source));
             }
             Err((members, mut whole)) => {
@@ -685,6 +688,25 @@ fn reached(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
                 // (S3's tie rule after the interval).
                 whole
                     .sort_by(|(ia, _, a), (ib, _, b)| ia.total_cmp(ib).then_with(|| a.cmp_ties(b)));
+                // The same from each source's rows as they are, clipped to
+                // its span as `whole`'s are.
+                let raw = |m: &Member| -> Arc<dyn DataSource> {
+                    match (m.lo, m.hi) {
+                        (0, u64::MAX) => Arc::clone(&m.raw),
+                        (lo, hi) => Arc::new(Tap::new(Arc::clone(&m.raw), lo, hi)),
+                    }
+                };
+                wholes.push(Arc::new(GroupSource::new(
+                    whole.iter().map(|(_, _, m)| raw(m)).collect(),
+                    members
+                        .iter()
+                        .map(|m| Member {
+                            source: Arc::clone(&m.raw),
+                            ..m.clone()
+                        })
+                        .collect(),
+                    Default::default(),
+                )));
                 children.push(Arc::new(GroupSource::new(
                     whole.into_iter().map(|(_, s, _)| s).collect(),
                     members.clone(),
@@ -694,7 +716,6 @@ fn reached(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
             }
         }
     }
-    let wholes = children.clone();
     let source: Arc<dyn DataSource> = match children.len() {
         1 => children.pop().expect("one"),
         _ => Arc::new(RecordingsSource::new(children)),

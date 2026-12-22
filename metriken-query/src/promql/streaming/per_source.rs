@@ -152,7 +152,8 @@ pub(crate) struct SourceGroups {
     /// found in them (S4).
     pub conflicts: Arc<super::conflicts::Conflicts>,
     /// Each of `parts` as the query's source reads it (a source, or the
-    /// group's sources combined), in the same order.
+    /// group's sources combined), in the same order, but without recording
+    /// rows for `conflicts`.
     pub wholes: Vec<Arc<dyn DataSource>>,
     /// Whether a leaf no part holds as the kind it reads (a bare counter
     /// inside a subquery) reads `wholes` one by one rather than the query's
