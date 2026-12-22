@@ -31,7 +31,7 @@ const MIN: u64 = 60 * S;
 const BASE: u64 = 1_700_000_000 * S;
 
 /// `hh:mm:ss` after `BASE` as a timestamp.
-fn at(h: u64, m: u64, s: u64) -> u64 {
+const fn at(h: u64, m: u64, s: u64) -> u64 {
     BASE + (h * 60 + m) * MIN + s * S
 }
 
@@ -1228,73 +1228,143 @@ fn a_restart_splits_the_series_its_source_feeds_whatever_their_labels() {
 }
 
 /// One source restarting (host a, 10:05) and two running on (b and c),
-/// with an inner expression joining series of several sources: a series
-/// is split at the restarts of the sources whose leaving out changes it.
-/// `sum(a) + sum(b)`, and `a + on() group_left b`, are split at a's
-/// restart, as `sum(cpu_cycles{host=~"a|b"})`, which takes the same values,
-/// is. Of `cpu_cycles and on() cpu_cycles{host="b"}`, `host="a"` is split
-/// at a's restart, as with a alone in the archive, and `host="b"` is not.
-/// `sum(b) or sum(cpu_cycles)` takes its series from `sum(b)`, so it is not
-/// split at a's restart, though `sum(cpu_cycles)` is fed by a.
-#[test]
-fn a_restart_splits_a_series_joined_from_several_sources_by_what_feeds_it() {
+/// written as one archive, as a alone and as b and c alone.
+struct Joined {
+    _dir: tempfile::TempDir,
+    all: ArchiveReader,
+    only_a: ArchiveReader,
+    only_bc: ArchiveReader,
+}
+
+fn joined() -> Joined {
     let dir = tempfile::tempdir().unwrap();
     let restart = at(10, 5, 0);
     let a = || varying_spec("a", 0.0, &[restart], None);
     let b = || varying_spec("b", 1.3, &[], None);
     let c = || varying_spec("c", 2.1, &[], None);
-    let all = archive(dir.path(), "abc", &[a(), b(), c()]);
-    let only_a = archive(dir.path(), "a", &[a()]);
-    let only_bc = archive(dir.path(), "bc", &[b(), c()]);
-    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
-    let find = |series: Vec<Series>, value: &str, query: &str| {
-        series
-            .into_iter()
-            .find(|s| s.labels.get("host").map(String::as_str) == Some(value))
-            .unwrap_or_else(|| panic!("{query}: no host={value}"))
-            .points
-    };
+    Joined {
+        all: archive(dir.path(), "abc", &[a(), b(), c()]),
+        only_a: archive(dir.path(), "a", &[a()]),
+        only_bc: archive(dir.path(), "bc", &[b(), c()]),
+        _dir: dir,
+    }
+}
+
+const JOINED_WINDOW: (u64, u64, f64) = (at(10, 2, 0), at(10, 9, 0), 1.0);
+
+/// The `host` series of `series`.
+fn host_series(series: Vec<Series>, host: &str, query: &str) -> Vec<(f64, f64)> {
+    series
+        .into_iter()
+        .find(|s| s.labels.get("host").map(String::as_str) == Some(host))
+        .unwrap_or_else(|| panic!("{query}: no host={host}"))
+        .points
+}
+
+/// A series a binary operation joins from two sources' sums is split at
+/// the restart of either (host a, 10:05): `sum(a) + sum(b)` is
+/// `sum(cpu_cycles{host=~"a|b"})`, which takes the same values.
+#[test]
+fn a_restart_splits_a_sum_of_two_sources_sums() {
+    let j = joined();
     for spec in RESTART_SPECS {
         for f in ["rate", "increase", "irate"] {
             let want = one_series(
-                &all,
+                &j.all,
                 &format!("{f}(sum(cpu_cycles{{host=~\"a|b\"}})[{spec}])"),
-                window,
+                JOINED_WINDOW,
             );
-            for joined in [
-                format!("{f}((sum(cpu_cycles{{host=\"a\"}}) + sum(cpu_cycles{{host=\"b\"}}))[{spec}])"),
-                format!(
-                    "{f}((cpu_cycles{{host=\"a\"}} + on() group_left cpu_cycles{{host=\"b\"}})[{spec}])"
-                ),
-            ] {
-                let got = one_series(&all, &joined, window);
-                assert_eq!(got.points, want.points, "{joined}");
-            }
+            let query = format!(
+                "{f}((sum(cpu_cycles{{host=\"a\"}}) + sum(cpu_cycles{{host=\"b\"}}))[{spec}])"
+            );
+            assert_eq!(
+                one_series(&j.all, &query, JOINED_WINDOW).points,
+                want.points,
+                "{query}"
+            );
+        }
+    }
+}
 
-            let or = format!("{f}((sum(cpu_cycles{{host=\"b\"}}) or sum(cpu_cycles))[{spec}])");
+/// `a + on() group_left b` is split at a's restart (10:05), as
+/// `sum(cpu_cycles{host=~"a|b"})`, which takes the same values, is.
+#[test]
+fn a_restart_splits_a_group_left_join_of_two_sources() {
+    let j = joined();
+    for spec in RESTART_SPECS {
+        for f in ["rate", "increase", "irate"] {
             let want = one_series(
-                &all,
-                &format!("{f}(sum(cpu_cycles{{host=\"b\"}})[{spec}])"),
-                window,
+                &j.all,
+                &format!("{f}(sum(cpu_cycles{{host=~\"a|b\"}})[{spec}])"),
+                JOINED_WINDOW,
             );
-            assert_eq!(one_series(&all, &or, window).points, want.points, "{or}");
+            let query = format!(
+                "{f}((cpu_cycles{{host=\"a\"}} + on() group_left cpu_cycles{{host=\"b\"}})[{spec}])"
+            );
+            assert_eq!(
+                one_series(&j.all, &query, JOINED_WINDOW).points,
+                want.points,
+                "{query}"
+            );
+        }
+    }
+}
 
+/// Of `cpu_cycles and on() cpu_cycles{host="b"}`, `host="a"` is split at
+/// a's restart (10:05), as with a alone in the archive, and `host="b"` is
+/// not, as with b and c alone.
+#[test]
+fn a_restart_splits_the_series_an_and_keeps_of_its_source() {
+    let j = joined();
+    for spec in RESTART_SPECS {
+        for f in ["rate", "increase", "irate"] {
+            let query = format!("{f}((cpu_cycles and on() cpu_cycles{{host=\"b\"}})[{spec}])");
+            let of_a = one_series(
+                &j.only_a,
+                &format!("{f}(cpu_cycles[{spec}])"),
+                JOINED_WINDOW,
+            );
+            let of_b = one_series(
+                &j.only_bc,
+                &format!("{f}(cpu_cycles{{host=\"b\"}}[{spec}])"),
+                JOINED_WINDOW,
+            );
             for path in [Path_::Batched, Path_::PerSeries] {
-                let and = format!("{f}((cpu_cycles and on() cpu_cycles{{host=\"b\"}})[{spec}])");
-                let got = range(&all, &and, window, path);
-                let want = one_series(&only_a, &format!("{f}(cpu_cycles[{spec}])"), window);
+                let got = range(&j.all, &query, JOINED_WINDOW, path);
                 assert_eq!(
-                    find(got.clone(), "a", &and),
-                    want.points,
-                    "{and} ({path:?})"
+                    host_series(got.clone(), "a", &query),
+                    of_a.points,
+                    "{query} ({path:?})"
                 );
-                let want = one_series(
-                    &only_bc,
-                    &format!("{f}(cpu_cycles{{host=\"b\"}}[{spec}])"),
-                    window,
+                assert_eq!(
+                    host_series(got, "b", &query),
+                    of_b.points,
+                    "{query} ({path:?})"
                 );
-                assert_eq!(find(got, "b", &and), want.points, "{and} ({path:?})");
             }
+        }
+    }
+}
+
+/// `sum(b) or sum(cpu_cycles)` takes its series from `sum(b)`, so it is not
+/// split at a's restart (10:05), though `sum(cpu_cycles)`, the side it is
+/// not taken from, is fed by a.
+#[test]
+fn a_restart_leaves_an_or_taken_from_the_other_side_alone() {
+    let j = joined();
+    for spec in RESTART_SPECS {
+        for f in ["rate", "increase", "irate"] {
+            let want = one_series(
+                &j.all,
+                &format!("{f}(sum(cpu_cycles{{host=\"b\"}})[{spec}])"),
+                JOINED_WINDOW,
+            );
+            let query = format!("{f}((sum(cpu_cycles{{host=\"b\"}}) or sum(cpu_cycles))[{spec}])");
+            assert_eq!(
+                one_series(&j.all, &query, JOINED_WINDOW).points,
+                want.points,
+                "{query}"
+            );
         }
     }
 }
