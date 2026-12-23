@@ -100,20 +100,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   increase between the last inner point before a restart and the old
   epoch's last row is not counted: `increase(c[r:s])` can be less than
   `increase(c[r])` by up to one step's increase. With an inner point at
-  each sample, the two agree. A series is split only at the restarts of
-  the sources that feed it, whatever its labels: those whose leaving out
-  changes the series' inner points within the range either side of the
-  restart, or removes the series. So `sum(c)` is split at every source's,
+  each sample, the two agree. A series is split only at the restarts of the
+  sources that feed it, whatever its labels: a source feeds a series when
+  evaluating the inner expression without that source's producer changes the
+  series' inner points within the range either side of the restart, or
+  removes the series. So `sum(c)` is split at every source's,
   `sum by (zone) (c)` at those of the sources in its zone,
   `sum(c{k="a"}) + sum(c{k="b"})` at a's and b's, `c and on() d` at its
   `c`'s source's, `x or y` at those of the side it is taken from, and a
-  series `label_replace` renamed at its source's. Where the inner
-  expression cannot be evaluated without a source, every series is split
-  at that source's restarts. The split removes the
-  reset only where each inner point reads the counter's current epoch
-  (the counter, an aggregate of it, or `rate` of it). An expression whose
-  window reaches back past the restart (`max_over_time(c[20s:5s])`)
-  carries the old epoch's values past the split and reads as a reset.
+  series `label_replace` renamed at its source's. Where the inner expression
+  cannot be evaluated without a source, every series is split at that
+  source's restarts. A restart after which the source holds no series of the
+  counter splits what the source fed before it. The evaluations without a
+  producer run only around each restart; past a bound on their work (64 times the subquery's
+  own evaluation), every series is split at every restart, so a series
+  another source's restart splits has no point for a step after it and reads
+  only the inner points after it for a range. The split removes the reset
+  only where each inner point reads the counter's current epoch (the
+  counter, an aggregate of it, or `rate` of it). An expression whose window
+  reaches back past the restart (`max_over_time(c[20s:5s])`) carries the old
+  epoch's values past the split and reads as a reset.
   `irate` is the rate between the last two points in `(t − range, t]`.
   `deriv` is the least-squares slope of the inner points in
   `(t − range, t]`, with no reset handling. The points carry no band and

@@ -1410,6 +1410,82 @@ fn a_restart_is_read_apart_beside_a_metric_only_another_source_holds() {
     }
 }
 
+/// A source whose new epoch holds no series of the counter still splits
+/// the series it fed before: a's `cpu_cycles{cpu="1"}` (restarting at
+/// 10:05) runs only before the restart, and b's runs on, so
+/// `sum(cpu_cycles{cpu="1"})` drops by a's count there. Whether a holds
+/// nothing after the restart or an unrelated `cpu="0"` series, `rate`,
+/// `increase` and `irate` of the subquery give the same points, with no
+/// spike: never above 4e6 a second (b's rate is at most 1.6e6).
+#[test]
+fn a_restart_with_no_series_after_it_splits_what_it_fed() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let epochs = [("e1", at(10, 0, 0)), ("e2", restart)];
+    let a = |after: bool| {
+        spec(
+            &[("host", "a")],
+            &epochs,
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            move |ts| Read {
+                counters: match (ts < restart, after) {
+                    (true, _) => vec![(
+                        "cpu_cycles/cpu=1",
+                        10_000_000_000_000 + varying(ts - BASE, 0.0),
+                    )],
+                    (false, true) => vec![("cpu_cycles/cpu=0", varying(ts - restart, 0.4))],
+                    (false, false) => Vec::new(),
+                },
+                gauges: vec![("g", 1)],
+                histograms: Vec::new(),
+                window: MS,
+            },
+        )
+    };
+    let b = || {
+        spec(
+            &[("host", "b")],
+            &[("e1", at(10, 0, 0))],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            |ts| Read {
+                counters: vec![("cpu_cycles/cpu=1", varying(ts - BASE, 1.3))],
+                gauges: Vec::new(),
+                histograms: Vec::new(),
+                window: MS,
+            },
+        )
+    };
+    let none = archive(dir.path(), "none", &[a(false), b()]);
+    let other = archive(dir.path(), "other", &[a(true), b()]);
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    for spec in RESTART_SPECS {
+        for f in ["rate", "increase", "irate"] {
+            let query = format!("{f}(sum(cpu_cycles{{cpu=\"1\"}})[{spec}])");
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let want = range(&other, &query, window, path);
+                let got = range(&none, &query, window, path);
+                assert_eq!(labels_of(&got), labels_of(&want), "{query} ({path:?})");
+                let [got] = &got[..] else {
+                    panic!("{query} ({path:?}): {} series", got.len());
+                };
+                assert_eq!(got.points, want[0].points, "{query} ({path:?})");
+                let range_s = match f {
+                    "increase" => 90.0,
+                    _ => 1.0,
+                };
+                for p in &got.points {
+                    assert!(
+                        p.1 <= 4e6 * range_s,
+                        "{query} ({path:?}) at {}: {}",
+                        p.0,
+                        p.1
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `increase` of a subquery after a restart counts each epoch's part from
 /// its first inner point to its last, so the increase between the last
 /// inner point before the restart and the old epoch's last row is not

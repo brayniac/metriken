@@ -2915,14 +2915,25 @@ struct Restart {
     /// Each series of the counters the epoch's member holds, and its first
     /// row in the epoch.
     rows: Vec<(crate::labels::Labels, u64)>,
+    /// The epoch's start: where it takes effect for a series none of `rows`
+    /// stands for (the epoch holds no series of the counters, or none that
+    /// agrees with the inner series).
+    start: u64,
     /// The labels of the inner series the source feeds around the restart:
     /// those whose points within `gap_ns` either side of the first inner
     /// point at or after the epoch's first row change, or which are gone,
     /// when the inner expression is evaluated without the source's process
-    /// group. `None` when an evaluation failed: the source then feeds every
-    /// series.
+    /// group. `None` when an evaluation failed, or past the bound on the
+    /// work of those evaluations: the source then feeds every series.
     fed: Option<std::collections::HashSet<crate::labels::Labels>>,
 }
+
+/// How many times the inner points per series of a subquery's own
+/// evaluation (from its lookback to its lookahead) the evaluations
+/// [`epoch_starts`] runs to find which series a restart splits may read in
+/// all. Past it, every restart splits every series. 64 keeps a rolling
+/// restart of 64 producers within a 10-minute `[1m:5s]` query exact.
+const REMOVAL_WORK_FACTOR: u64 = 64;
 
 /// The producer epochs after a source's first, over the members of the
 /// query's process groups that hold a counter the inner expression names
@@ -2932,7 +2943,9 @@ struct Restart {
 /// subquery read the inner points of a series on either side of a restart
 /// of a source feeding it apart ([`series_epochs`], [`epoch_runs`]), as the
 /// selector reads each epoch as a member of its own: a restart adds no
-/// increase.
+/// increase. An epoch holding no series of the counters, after one that
+/// held them near its start, takes effect from its start (`from_ts`): its
+/// series' inner points before the restart end there.
 ///
 /// A source feeds an inner series around a restart when leaving out its
 /// process group (every source of the producer process, copies included,
@@ -2944,24 +2957,31 @@ struct Restart {
 /// of the side it is taken from, and one of `label_replace(c, ...)` by its
 /// source whatever the labels. A series whose points the source leaves as
 /// they are (`max(c)` where another source's is larger) is not split.
-/// Without the group, every name resolves against the whole query's
-/// source, and a metric only the group holds gives no series. The inner
-/// expression is evaluated once over every part (each read without
-/// recording rows for the query's conflicts), and once without each
-/// restarting process group, over the span from `gap_ns` before the first
-/// restart's inner point to `gap_ns` after the last (and the lookback
-/// before it): one evaluation per restarting group plus one, however many
-/// times each restarts. A subquery nested in the inner expression does the
-/// same within each of them. When an evaluation fails, every series is
-/// taken as fed.
 ///
-/// An epoch with a row at or before `from` is left out: every row of the
-/// epoch before it is then at least the lookback before the first inner
-/// point, past the hold of an unheld counter, so no inner point reads the
-/// old epoch for a series of it. Whether it has one is read from the
-/// epoch's start in widening spans, so an epoch that started long before
-/// the query is not read to its end. An epoch's rows are then read from
-/// `from`.
+/// The inner expression is evaluated again over every source, and once
+/// without each restarting process group; there, a metric only that group
+/// holds gives no series. Both are evaluated only around that group's own
+/// restarts: over `gap_ns` either side of each restart's first inner point,
+/// windows that come within a lookback of each other read as one, each
+/// from the lookback before it (the members read without recording rows
+/// for the query's conflicts). So the work is about two evaluations of
+/// `2 × gap_ns` and a lookback per restart, whatever the query's length.
+/// Past [`REMOVAL_WORK_FACTOR`] times the inner points per series of
+/// `(from, to]`, in all, nothing is evaluated and every restart splits every
+/// series. That gives no spike, but a series a restart does not feed then
+/// has no point from the restart's first inner point to its second, and for
+/// a range after it reads only the inner points after the restart, as a
+/// restart of its own source would. A `rate`, `irate` or `increase` of a
+/// subquery nested in the inner expression does the same within each of
+/// these evaluations. When an evaluation fails, every series is taken as
+/// fed.
+///
+/// An epoch with a row at or before `from` is left out: its first row
+/// precedes every inner point, so each inner point of a series it holds
+/// reads that epoch once the series has a row in it. Whether it has one is
+/// read from the epoch's start in widening spans, so an epoch that started
+/// long before the query is not read to its end. An epoch's rows are then
+/// read from `from`.
 fn epoch_starts(
     ctx: &Ctx<'_>,
     over: &InnerOver<'_>,
@@ -2975,17 +2995,19 @@ fn epoch_starts(
     let filter = crate::labels::Labels::default();
     // Whether `m` holds a row of one of `names` in `[lo, until]`.
     let any_row = |m: &per_source::Member, lo: u64, until: u64| {
-        names.iter().any(|name| {
-            m.raw.counters(name, &filter, lo, until).is_some_and(|c| {
-                c.series
-                    .iter()
-                    .any(|s| s.timestamps.iter().any(|t| (lo..=until).contains(t)))
+        lo <= until
+            && names.iter().any(|name| {
+                m.raw.counters(name, &filter, lo, until).is_some_and(|c| {
+                    c.series
+                        .iter()
+                        .any(|s| s.timestamps.iter().any(|t| (lo..=until).contains(t)))
+                })
             })
-        })
     };
+    let step_ns = over.step_ns;
     // Each restart: its process group's index among the parts, its rows,
-    // and its first inner point.
-    type Found = (usize, Vec<(crate::labels::Labels, u64)>, u64);
+    // its start, and its first inner point.
+    type Found = (usize, Vec<(crate::labels::Labels, u64)>, u64, u64);
     let mut found: Vec<Found> = Vec::new();
     for (index, part) in groups.parts.iter().enumerate() {
         let per_source::Part::Group(members) = part else {
@@ -3000,10 +3022,16 @@ fn epoch_starts(
             })
             .collect();
         for m in &holding {
-            // Not the source's first epoch, and with rows the inner points
-            // can read.
-            let later = holding.iter().any(|o| o.same_source(m) && o.lo < m.lo);
-            if !later || m.lo > to || m.hi < from {
+            // The source's epoch before this one; none for its first.
+            let Some(before) = holding
+                .iter()
+                .filter(|o| o.same_source(m) && o.lo < m.lo)
+                .max_by_key(|o| o.lo)
+            else {
+                continue;
+            };
+            // With rows the inner points can read.
+            if m.lo > to || m.hi < from {
                 continue;
             }
             // A row at or before `from`: read from the epoch's start, a
@@ -3011,7 +3039,7 @@ fn epoch_starts(
             // time, up to `from`.
             if m.lo <= from {
                 let until = from.min(m.hi);
-                let mut span = over.step_ns.max(1_000_000_000);
+                let mut span = step_ns.max(1_000_000_000);
                 let found = loop {
                     let end = m.lo.saturating_add(span).min(until);
                     if any_row(m, m.lo, end) {
@@ -3026,9 +3054,9 @@ fn epoch_starts(
                     continue;
                 }
             }
+            let read_from = m.lo.max(from);
             let mut rows = Vec::new();
             for name in &names {
-                let read_from = m.lo.max(from);
                 let Some(counters) = m.raw.counters(name, &filter, read_from, m.hi.min(to)) else {
                     continue;
                 };
@@ -3038,20 +3066,69 @@ fn epoch_starts(
                     }
                 }
             }
-            let Some(first) = rows.iter().map(|(_, t)| *t).min() else {
-                continue;
+            let first = match rows.iter().map(|(_, t)| *t).min() {
+                Some(first) => first,
+                // No series of the counters in the epoch: a restart from its
+                // start when the epoch before held one within the lookback
+                // and `gap_ns` before it, which an inner point near the
+                // restart can read.
+                None if m.lo > from
+                    && any_row(
+                        before,
+                        before
+                            .lo
+                            .max(from)
+                            .max(m.lo.saturating_sub(over.lookback.saturating_add(gap_ns))),
+                        before.hi.min(m.lo),
+                    ) =>
+                {
+                    m.lo
+                }
+                None => continue,
             };
-            let at = first.div_ceil(over.step_ns).saturating_mul(over.step_ns);
-            found.push((index, rows, at));
+            let at = first.div_ceil(step_ns).saturating_mul(step_ns);
+            found.push((index, rows, m.lo, at));
         }
     }
-    let (Some(lo), Some(hi)) = (
-        found.iter().map(|(.., at)| *at).min(),
-        found.iter().map(|(.., at)| *at).max(),
-    ) else {
+    if found.is_empty() {
         return Vec::new();
-    };
-    let span = (lo.saturating_sub(gap_ns), hi.saturating_add(gap_ns));
+    }
+    // Each restarting group's windows: `gap_ns` either side of each of its
+    // restarts' first inner points, in order, those within a lookback of
+    // each other merged.
+    let mut windows: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
+    let mut order: Vec<(usize, u64)> = found.iter().map(|(i, .., at)| (*i, *at)).collect();
+    order.sort_unstable();
+    for (index, at) in order {
+        let window = (at.saturating_sub(gap_ns), at.saturating_add(gap_ns));
+        match windows.last_mut() {
+            Some((i, list)) if *i == index => match list.last_mut() {
+                Some(last) if window.0 <= last.1.saturating_add(over.lookback) => {
+                    last.1 = last.1.max(window.1)
+                }
+                _ => list.push(window),
+            },
+            _ => windows.push((index, vec![window])),
+        }
+    }
+    // The inner points per series the evaluations read, two for each window
+    // (with and without its group), against the bound.
+    let work: u64 = windows
+        .iter()
+        .flat_map(|(_, list)| list)
+        .map(|(a, b)| 2 * ((b - a).saturating_add(over.lookback) / step_ns + 1))
+        .fold(0, u64::saturating_add);
+    let bound = REMOVAL_WORK_FACTOR.saturating_mul(to.saturating_sub(from) / step_ns + 1);
+    if work > bound {
+        return found
+            .into_iter()
+            .map(|(_, rows, start, _)| Restart {
+                rows,
+                start,
+                fed: None,
+            })
+            .collect();
+    }
     // The parts but the one at `left_out`, their members read without
     // recording their rows for the conflicts the query reports.
     let read = |left_out: Option<usize>| {
@@ -3088,9 +3165,9 @@ fn epoch_starts(
             partial: true,
         }
     };
-    // Each series' points over the span, by labels.
+    // Each series' points over `span`, by labels.
     type Points = std::collections::HashMap<crate::labels::Labels, Vec<(u64, u64)>>;
-    let points = |groups: &SourceGroups| -> Option<Points> {
+    let points = |groups: &SourceGroups, span: (u64, u64)| -> Option<Points> {
         let series = over
             .evaluate(ctx, (ctx.source, None, Some(groups)), span)
             .ok()?;
@@ -3108,25 +3185,30 @@ fn epoch_starts(
                 .collect(),
         )
     };
-    let all = points(&read(None));
     // The points of `pts` within `gap_ns` either side of `at`.
     let around = |pts: &[(u64, u64)], at: u64| -> std::ops::Range<usize> {
         let a = pts.partition_point(|(t, _)| *t < at.saturating_sub(gap_ns));
         let b = pts.partition_point(|(t, _)| *t <= at.saturating_add(gap_ns));
         a..b.max(a)
     };
-    let mut without: Vec<(usize, Option<Points>)> = Vec::new();
-    let mut out = Vec::new();
-    for (index, rows, at) in found {
-        let k = match without.iter().position(|(o, _)| *o == index) {
-            Some(k) => k,
-            None => {
-                let rest = all.as_ref().and_then(|_| points(&read(Some(index))));
-                without.push((index, rest));
-                without.len() - 1
-            }
-        };
-        let fed = all.as_ref().zip(without[k].1.as_ref()).map(|(all, rest)| {
+    let everything = read(None);
+    // Each window's evaluations, with and without its group, as needed.
+    let mut evaluated: std::collections::HashMap<(usize, usize), Option<(Points, Points)>> =
+        Default::default();
+    let mut out = Vec::with_capacity(found.len());
+    for (index, rows, start, at) in found {
+        let list = &windows
+            .iter()
+            .find(|(i, _)| *i == index)
+            .expect("every restart's group has windows")
+            .1;
+        let w = list.partition_point(|(_, b)| *b < at);
+        let pair = evaluated.entry((index, w)).or_insert_with(|| {
+            let all = points(&everything, list[w])?;
+            let rest = points(&read(Some(index)), list[w])?;
+            Some((all, rest))
+        });
+        let fed = pair.as_ref().map(|(all, rest)| {
             all.iter()
                 .filter(|(labels, pts)| {
                     let near = &pts[around(pts, at)];
@@ -3138,7 +3220,7 @@ fn epoch_starts(
                 .map(|(labels, _)| labels.clone())
                 .collect()
         });
-        out.push(Restart { rows, fed });
+        out.push(Restart { rows, start, fed });
     }
     out
 }
@@ -3148,8 +3230,9 @@ fn epoch_starts(
 /// whose source feeds the series, the first row in the epoch of the counter
 /// series that agree with `labels` on every label both carry, or of every
 /// one when none does (a label `label_replace` rewrote, or a series an
-/// aggregation or a binary operation takes from several). A restart whose
-/// evaluation failed is taken as feeding every series.
+/// aggregation or a binary operation takes from several), or the epoch's
+/// start when it holds none. A restart whose evaluation failed, or past the
+/// bound on that work, is taken as feeding every series.
 fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u64> {
     let agrees = |held: &crate::labels::Labels| {
         labels
@@ -3169,6 +3252,7 @@ fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u6
                 .map(|(_, first)| *first)
                 .min()
                 .or_else(|| r.rows.iter().map(|(_, first)| *first).min())
+                .or(Some(r.start))
         })
         .collect();
     out.sort_unstable();

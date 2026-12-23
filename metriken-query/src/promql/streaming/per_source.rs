@@ -157,9 +157,9 @@ pub(crate) struct SourceGroups {
     pub wholes: Vec<Arc<dyn DataSource>>,
     /// Whether a leaf no part holds as the kind it reads (a bare counter
     /// inside a subquery) reads `wholes` one by one rather than the query's
-    /// source: so `parts` can leave a process group out, which a subquery's
-    /// `rate` evaluates its inner expression without to tell which series
-    /// the process feeds.
+    /// source. Set by `epoch_starts`, whose evaluations leave a process
+    /// group out of `parts`; a metric only that group holds then gives no
+    /// series.
     pub partial: bool,
 }
 
