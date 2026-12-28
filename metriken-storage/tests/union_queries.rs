@@ -1671,7 +1671,8 @@ fn peak(series: &BTreeMap<Labels, Vec<(f64, f64)>>) -> (f64, f64) {
 /// series `sum` gives is split where a's rows stop as well as at its new
 /// epoch's first row, so `rate`, `increase` and `irate` of the subquery
 /// stay within the sum's rate (at most 3.2e6/s; `increase` that times the
-/// range), and instants and short ranges give the range's points.
+/// range), and instants and short ranges give the range's points, as they
+/// do for two shapes with a subquery nested inside.
 #[test]
 fn a_restart_with_downtime_is_split_where_the_rows_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -1697,6 +1698,14 @@ fn a_restart_with_downtime_is_split_where_the_rows_stop() {
         // and after a's new epoch's first row.
         let points = &full[&Labels::new()];
         assert!(points.iter().any(|p| ns(p.0) == restart + 5 * S), "{query}");
+    }
+    // A subquery nested in the inner expression finds its own edges within
+    // each evaluation, and gives the same points whatever its span.
+    for query in [
+        "rate(sum(rate(cpu_cycles[30s:5s]))[1m:5s])",
+        "irate(max_over_time(rate(cpu_cycles[1m])[30s:5s])[1m:5s])",
+    ] {
+        assert_shorter_queries_agree(&reader, query, near, ranges);
     }
 }
 
