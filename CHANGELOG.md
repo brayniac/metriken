@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### metriken-query (unreleased)
+
+- **Added:** `rate`, `irate`, `increase` and `deriv` take a subquery, as the
+  `*_over_time` functions do: `rate(sum(c)[5m:15s])`, `deriv(avg(g)[10m:1m])`.
+  The inner expression is evaluated at the multiples of the subquery's step
+  and its points are taken as samples. `rate` and `increase` treat them as
+  this crate's `rate(c[range])` treats a counter's samples, not as
+  Prometheus does: a decrease between two points is a counter reset, with
+  the later point as the increase, and the values are interpolated to the
+  window's edges, with no extrapolation. So at the multiples of 5 s,
+  `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`
+  (when the range is a multiple of the step).
+  A reset between two inner points loses the increase before it, and in
+  `sum(c)` a reset of one series reads as a reset of the sum, as in
+  Prometheus. Where a source's rows of the counter start or stop, `rate`,
+  `increase` and `irate` read the inner points on either side apart, as
+  `rate(c[range])` reads each producer epoch. The rows start at each
+  epoch's first row: after a restart, and where a source joins. They stop
+  at an epoch's last row when no row of the source follows within the step
+  (or the counter's interval, if longer): before a restart with longer
+  downtime, and where a source leaves. So across such a restart a series
+  has three parts: up to the stop, the downtime, and from the new epoch's
+  first row. `increase` sums each part's increase within the window, so a
+  restart, a source joining and a source leaving add no increase, and
+  `rate(c[r:s])` stays `rate(c[r])` at the multiples of `s` when the
+  restart is at one. Each part's increase runs from its first inner point
+  to its last, so the increase between the last inner point before a
+  restart and the old epoch's last row is not counted: `increase(c[r:s])`
+  can be less than `increase(c[r])` by up to one step's increase. With an
+  inner point at each sample, the two agree.
+  A series is split only where the sources that feed it start or stop,
+  whatever its labels: a source feeds a series when evaluating the inner
+  expression without that source's producer changes the series' inner
+  points within the range either side, or removes the series. So `sum(c)`
+  is split at every source's edges, `sum by (zone) (c)` at those of the
+  sources in its zone, `sum(c{k="a"}) + sum(c{k="b"})` at a's and b's,
+  `c and on() d` at its `c`'s source's, `x or y` at those of the side it is
+  taken from, and a series `label_replace` renamed at its source's. Where
+  the inner expression cannot be evaluated without a source, every series
+  is split at that source's edges. An inner expression of selectors,
+  subqueries and functions of one vector argument is evaluated again once
+  around each edge over the edge's producer alone. Any other is evaluated
+  again over every source and over every source but each producer with an
+  edge, so for an aggregation or a binary operator the work grows with the
+  number of producers starting or stopping in the query times the number
+  of sources, with no bound. The split removes the reset only where each
+  inner point reads the counter's current epoch (the counter, an aggregate
+  of it, or `rate` of it). An expression whose window reaches back past
+  the edge (`max_over_time(c[20s:5s])`) carries the old epoch's values past
+  the split and reads as a reset, and in an aggregate a series that starts
+  or stops while its source's other series run on reads as an increase or
+  a reset.
+  `irate` is the rate between the last two points in `(t − range, t]`.
+  `deriv` is the least-squares slope of the inner points in
+  `(t − range, t]`, with no reset handling. The points carry no band and
+  no metric name.
+  Inside a subquery a bare counter selector now reads the counter's values
+  where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
+  Under these four functions its inner points stop at the counter's last
+  sample and skip gaps in its samples (a `*_over_time` still holds the
+  value), and with `offset` or `@` it is refused. A series' data ends at
+  an inner point with no next inner point within the range (rounded up to
+  whole steps) after it: the four give a point for less than a step past
+  it and none after, until the next inner point; `rate` and `increase`
+  hold the value at that point. So across a gap longer than the range,
+  where `rate(c[1m])` interpolates, `rate(c[1m:5s])` has no value. A
+  shorter gap spanning the query's end is interpolated across as in a
+  longer query: the inner expression is read up to the range past the
+  end. An instant query at a counter's newest sample has a value when an
+  inner point is within a step before it, and up to a step past the end of
+  the data `rate(c[1m:5s])` can give a value where `rate(c[1m])` gives
+  none.
+
 ### metriken-query 0.54.1
 
 - **Fixed:** over a process group, a read within one interval after a
@@ -88,69 +161,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   In metriken-query 0.42.0 through 0.53.2 for `deriv`, `idelta` and
   `avg_over_time`, and 0.51.0 through 0.53.2 for the other `*_over_time`
   functions.
-
-- **Added:** `rate`, `irate`, `increase` and `deriv` take a subquery, as the
-  `*_over_time` functions do: `rate(sum(c)[5m:15s])`, `deriv(avg(g)[10m:1m])`.
-  The inner expression is evaluated at the multiples of the subquery's step
-  and its points are taken as samples. `rate` and `increase` treat them as
-  this crate's `rate(c[range])` treats a counter's samples, not as
-  Prometheus does: a decrease between two points is a counter reset, with
-  the later point as the increase, and the values are interpolated to the
-  window's edges, with no extrapolation. So at the multiples of 5 s,
-  `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`
-  (when the range is a multiple of the step).
-  A reset between two inner points loses the increase before it, and in
-  `sum(c)` a reset of one series, or a series ending, reads as a reset of
-  the sum, as in Prometheus. A producer restart is not a reset: `rate`,
-  `increase` and `irate` read the inner points on either side of it
-  apart, from the new epoch's first row, as `rate(c[range])` reads each
-  producer epoch, and `increase` sums each side's increase within the
-  window, so the restart adds no increase and `rate(c[r:s])` stays
-  `rate(c[r])` at the multiples of `s` when the restart is at one. Each
-  part's increase runs from its first inner point to its last, so the
-  increase between the last inner point before a restart and the old
-  epoch's last row is not counted: `increase(c[r:s])` can be less than
-  `increase(c[r])` by up to one step's increase. With an inner point at
-  each sample, the two agree. A series is split only at the restarts of the
-  sources that feed it, whatever its labels: a source feeds a series when
-  evaluating the inner expression without that source's producer changes the
-  series' inner points within the range either side of the restart, or
-  removes the series. So `sum(c)` is split at every source's,
-  `sum by (zone) (c)` at those of the sources in its zone,
-  `sum(c{k="a"}) + sum(c{k="b"})` at a's and b's, `c and on() d` at its
-  `c`'s source's, `x or y` at those of the side it is taken from, and a
-  series `label_replace` renamed at its source's. Where the inner expression
-  cannot be evaluated without a source, every series is split at that
-  source's restarts. A restart after which the source holds no series of the
-  counter splits what the source fed before it. The evaluations without a
-  producer run only around each restart; past a bound on their work (64 times the subquery's
-  own evaluation), every series is split at every restart, so a series
-  another source's restart splits has no point for a step after it and reads
-  only the inner points after it for a range. The split removes the reset
-  only where each inner point reads the counter's current epoch (the
-  counter, an aggregate of it, or `rate` of it). An expression whose window
-  reaches back past the restart (`max_over_time(c[20s:5s])`) carries the old
-  epoch's values past the split and reads as a reset.
-  `irate` is the rate between the last two points in `(t − range, t]`.
-  `deriv` is the least-squares slope of the inner points in
-  `(t − range, t]`, with no reset handling. The points carry no band and
-  no metric name.
-  Inside a subquery a bare counter selector now reads the counter's values
-  where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
-  Under these four functions its inner points stop at the counter's last
-  sample and skip gaps in its samples (a `*_over_time` still holds the
-  value), and with `offset` or `@` it is refused. A series' data ends at
-  an inner point with no next inner point within the range (rounded up to
-  whole steps) after it: the four give a point for less than a step past
-  it and none after, until the next inner point; `rate` and `increase`
-  hold the value at that point. So across a gap longer than the range,
-  where `rate(c[1m])` interpolates, `rate(c[1m:5s])` has no value. A
-  shorter gap spanning the query's end is interpolated across as in a
-  longer query: the inner expression is read up to the range past the
-  end. An instant query at a counter's newest sample has a value when an
-  inner point is within a step before it, and up to a step past the end of
-  the data `rate(c[1m:5s])` can give a value where `rate(c[1m])` gives
-  none.
 
 ### metriken-query 0.53.2
 

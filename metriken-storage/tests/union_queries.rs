@@ -1697,6 +1697,54 @@ fn a_restart_with_downtime_is_split_where_the_rows_stop() {
     }
 }
 
+/// A restart whose new epoch's first row follows the old epoch's last
+/// within the hold (rows stop at 10:04:59 and resume at 10:05:03, the hold
+/// 5 s) is no stop: the inner point at 10:05:00 reads the old epoch's last
+/// row and stays with the old epoch's points. Up to 10:05:00, `rate` and
+/// `increase` of `cpu_cycles{host="a"}[1m:5s]` and of
+/// `sum(cpu_cycles)[1m:5s]` at the multiples of 5 s give what they give
+/// over the same rows with no restart.
+#[test]
+fn a_first_row_within_the_hold_leaves_the_point_before_it_in_the_old_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let whole = (at(10, 0, 0), at(10, 10, 0));
+    let down = Some((r - S, r + 3 * S));
+    let b = || host_spec("b", 1.3, whole, &[], (None, None));
+    let restarted = archive(
+        dir.path(),
+        "restarted",
+        &[host_spec("a", 0.0, whole, &[r], (None, down)), b()],
+    );
+    let running = archive(
+        dir.path(),
+        "running",
+        &[host_spec("a", 0.0, whole, &[], (None, down)), b()],
+    );
+    let window = (at(10, 2, 0), r, 1.0);
+    for f in ["rate", "increase"] {
+        for inner in ["cpu_cycles{host=\"a\"}", "sum(cpu_cycles)"] {
+            let query = format!("{f}({inner}[1m:5s])");
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let on_steps = |reader: &ArchiveReader| -> Vec<(f64, f64)> {
+                    let all = by_labels(reader, &query, window, path);
+                    let [(_, points)] = &all.into_iter().collect::<Vec<_>>()[..] else {
+                        panic!("{query} ({path:?}): not one series");
+                    };
+                    points
+                        .iter()
+                        .copied()
+                        .filter(|p| (ns(p.0) / S) % 5 == 0)
+                        .collect()
+                };
+                let want = on_steps(&running);
+                assert_eq!(want.last().map(|p| ns(p.0)), Some(r), "{query} ({path:?})");
+                assert_eq!(on_steps(&restarted), want, "{query} ({path:?})");
+            }
+        }
+    }
+}
+
 /// A restart whose new epoch holds no counter row until 10:07, two minutes
 /// on, while its gauge rows go on: a point near the restart has the same
 /// value in a range ending before 10:07 (where the new epoch's first row is
@@ -1955,6 +2003,41 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
                     "{query} ({path:?})"
                 );
             }
+        }
+    }
+}
+
+/// A row of an epoch followed by the next within the hold is no stop, when
+/// the rows are further apart than a step and the range: with rows every
+/// 90 s (the hold 90 s), `rate`, `increase` and `irate` of
+/// `cpu_cycles[1m:5s]` and of `sum(cpu_cycles)[1m:5s]` give the 7-minute
+/// range's points as instants every 5 s and as 30 s ranges, though a short
+/// query reads rows only up to a minute and a step past its end.
+#[test]
+fn rows_further_apart_than_the_range_are_no_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let sparse = |host: &'static str, phase: f64| {
+        let mut s = host_spec(
+            host,
+            phase,
+            (at(10, 0, 0), at(10, 10, 0)),
+            &[],
+            (None, None),
+        );
+        s.rows = rows(at(10, 0, 0), at(10, 10, 0), 90 * S);
+        s
+    };
+    let reader = archive(dir.path(), "sparse", &[sparse("a", 0.0), sparse("b", 1.3)]);
+    for f in ["rate", "increase", "irate"] {
+        for inner in ["cpu_cycles", "sum(cpu_cycles)"] {
+            let query = format!("{f}({inner}[1m:5s])");
+            let full = assert_shorter_queries_agree(
+                &reader,
+                &query,
+                ((at(10, 3, 0), at(10, 6, 0)), 5),
+                ((at(10, 3, 0), at(10, 6, 0)), 30),
+            );
+            assert!(!full.is_empty(), "{query}");
         }
     }
 }
