@@ -2048,9 +2048,9 @@ fn rows_further_apart_than_the_range_are_no_stop() {
 /// last rows' values for 30 s past the stop, and those inner points stay in
 /// the epoch's part, so `rate` of it at 10:05:20 still reads the increase
 /// before the stop. Where an inner series comes from no row (`or
-/// vector(0)` gives 0 after the stop), the stop splits it, and `rate`,
-/// `increase` and `irate` of `(sum(cpu_cycles) or vector(0))[1m:5s]` stay
-/// within the sum's rate.
+/// vector(1e12)` gives 1e12 after the stop, below the sum), the stop splits
+/// it, and `rate`, `increase` and `irate` of `(sum(cpu_cycles) or
+/// vector(1e12))[1m:5s]` stay within the sum's rate.
 #[test]
 fn a_stop_of_every_source_splits_only_a_series_of_no_row() {
     let dir = tempfile::tempdir().unwrap();
@@ -2075,7 +2075,7 @@ fn a_stop_of_every_source_splits_only_a_series_of_no_row() {
         assert!(point.1 > 1e6, "{held} ({path:?}) at 10:05:20: {}", point.1);
     }
     for (f, limit) in [("rate", 4e6), ("irate", 4e6), ("increase", 4e6 * 60.0)] {
-        let query = format!("{f}((sum(cpu_cycles) or vector(0))[1m:5s])");
+        let query = format!("{f}((sum(cpu_cycles) or vector(1e12))[1m:5s])");
         for path in [Path_::Batched, Path_::PerSeries] {
             let got = by_labels(&reader, &query, window, path);
             let (t, v) = peak(&got);
