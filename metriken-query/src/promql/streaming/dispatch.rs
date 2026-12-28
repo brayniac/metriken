@@ -3075,8 +3075,9 @@ fn one_process_shape(expr: &Expr) -> bool {
 ///
 /// An edge with no inner point of any series on its far side (`reach`, the
 /// first inner point and the last, the first past the grid's end included)
-/// splits nothing and is left out: a start at or before the first inner
-/// point, a stop after the last; its first rows are not read. So is a stop
+/// splits nothing and is left out: a start where every series of the
+/// counters the source holds has a row by the first inner point (its other
+/// first rows are not read), and a stop after the last. So is a stop
 /// after which no source has a row, when every series the inner expression
 /// gives comes from rows ([`reads_only_rows`]): an inner point after it
 /// still reads the epoch's rows (`max_over_time(c[30s:5s])` holds them), so
@@ -3267,8 +3268,8 @@ fn epoch_starts(
                 latest = u64::MAX;
                 continue;
             }
-            // Its first rows, unless it has one at or before `from`, or its
-            // first inner point is at or before every series' first. Each
+            // Its first rows, unless it has one at or before `from`, or each
+            // series has one by every series' first inner point. Each
             // series' first row is read up to a hold past `to`, so a series
             // whose first row is past `to` is not split at another's.
             let before =
@@ -3278,9 +3279,34 @@ fn epoch_starts(
                 true => None,
                 false => first_forward(epoch, read_from, epoch.hi.min(to)),
             };
+            // Every series of the counters the epoch's sources hold, when each
+            // has a row by the first inner point: then each splits at or
+            // before every series' first inner point, which is nothing.
+            let by_first_point = |first: u64| {
+                if first > first_point {
+                    return false;
+                }
+                let strip = |l: &std::collections::BTreeMap<String, String>| {
+                    let mut l = l.clone();
+                    l.remove("__name__");
+                    l
+                };
+                let seen: std::collections::HashSet<_> = epoch
+                    .sources
+                    .iter()
+                    .flat_map(|&(source, a, b)| rows(source, read_from.max(a), b.min(first_point)))
+                    .map(|(labels, _)| strip(&labels.inner))
+                    .collect();
+                epoch.sources.iter().all(|&(source, ..)| {
+                    names
+                        .iter()
+                        .flat_map(|n| source.counter_labels(n))
+                        .all(|l| seen.contains(&strip(&l)))
+                })
+            };
             if let Some(first) = first {
                 let at = first.div_ceil(step_ns).saturating_mul(step_ns);
-                if first_point < at {
+                if !by_first_point(first) {
                     let mut firsts: Vec<(crate::labels::Labels, u64)> = Vec::new();
                     for &(source, a, b) in &epoch.sources {
                         for (labels, ts) in

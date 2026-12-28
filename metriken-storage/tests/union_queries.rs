@@ -2092,6 +2092,89 @@ fn a_stop_of_every_source_splits_only_a_series_of_no_row() {
     }
 }
 
+/// A restart after which one series' first row (`cpu="1"`, 8 s on) is
+/// after the other's: a query whose first inner point is at the restart
+/// still splits `cpu="1"` at its own first row. Under
+/// `max_over_time(cpu_cycles[30s:5s])` the inner point 5 s after the
+/// restart still holds the old epoch's values and stays in the old part, so
+/// ranges starting from 55 s to 75 s after the restart give the 7-minute
+/// range's points.
+#[test]
+fn a_late_series_is_split_in_a_query_starting_at_the_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let restart = at(10, 5, 0);
+    let late = 8;
+    let read = move |ts: u64| {
+        let value = |phase: f64| {
+            if ts < restart {
+                10_000_000_000_000 + varying(ts - BASE, phase)
+            } else {
+                5_000_000_000_000 + varying(ts - restart, phase)
+            }
+        };
+        let mut counters = vec![("cpu_cycles/cpu=0", value(0.0))];
+        if !(restart - S < ts && ts < restart + late * S) {
+            counters.push(("cpu_cycles/cpu=1", value(1.3)));
+        }
+        Read {
+            counters,
+            gauges: Vec::new(),
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let reader = archive(
+        dir.path(),
+        "late_series",
+        &[spec(
+            &[("host", "a")],
+            &[("e1", at(10, 0, 0)), ("e2", restart)],
+            rows(at(10, 0, 0), at(10, 10, 0), S),
+            read,
+        )],
+    );
+    for (f, inner) in [
+        ("rate", "cpu_cycles"),
+        ("increase", "cpu_cycles"),
+        ("irate", "cpu_cycles"),
+        ("rate", "max_over_time(cpu_cycles[30s:5s])"),
+    ] {
+        let query = format!("{f}({inner}[1m:5s])");
+        let full = by_labels(
+            &reader,
+            &query,
+            (at(10, 2, 0), at(10, 9, 0), 1.0),
+            Path_::Batched,
+        );
+        for start in (restart + 55 * S..=restart + 75 * S).step_by(S as usize) {
+            let end = start + 30 * S;
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let got = by_labels(&reader, &query, (start, end, 1.0), path);
+                for (labels, pts) in &got {
+                    let want: Vec<(f64, f64)> = full[labels]
+                        .iter()
+                        .copied()
+                        .filter(|p| ns(p.0) >= start && ns(p.0) <= end)
+                        .collect();
+                    assert_eq!(
+                        pts.len(),
+                        want.len(),
+                        "{query} {labels:?} from {} ({path:?})",
+                        (start - restart) / S
+                    );
+                    for (g, w) in pts.iter().zip(&want) {
+                        assert!(
+                            g.0 == w.0 && (g.1 - w.1).abs() <= 1e-9 * w.1.abs().max(1.0),
+                            "{query} {labels:?} from {} ({path:?}): {g:?} against {w:?}",
+                            (start - restart) / S
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 40 sources restarting 3 s apart from 10:04: `rate`, `increase` and
 /// `irate` of `cpu_cycles[1m:5s]` and `rate` of `sum by (zone)
 /// (cpu_cycles)[1m:5s]` give the 7-minute range's points as instants every
