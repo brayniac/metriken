@@ -3324,7 +3324,7 @@ fn epoch_starts(
             // Its last row, when no row of the source follows within the
             // hold.
             let last = last_back(epoch, read_from, epoch.hi.min(to));
-            let after = last.map_or(to, |l| l).saturating_add(1);
+            let after = last.unwrap_or(to).saturating_add(1);
             if after <= epoch.hi && first_forward(epoch, after, epoch.hi).is_some() {
                 latest = u64::MAX;
                 continue;

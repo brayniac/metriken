@@ -1486,6 +1486,9 @@ fn a_restart_with_no_series_after_it_splits_what_it_fed() {
     }
 }
 
+/// A span of time, both ends excluded, or none.
+type Gap = Option<(u64, u64)>;
+
 /// A source of `cpu_cycles{host}` (one series counting at [`varying`]'s
 /// rate, `phase`) and a gauge `g`, with rows each second from `from` to
 /// `to`, whose producer restarts at each of `restarts` (up to two): the
@@ -1497,7 +1500,7 @@ fn host_spec(
     phase: f64,
     (from, to): (u64, u64),
     restarts: &[u64],
-    (quiet, down): (Option<(u64, u64)>, Option<(u64, u64)>),
+    (quiet, down): (Gap, Gap),
 ) -> Spec {
     const NAMES: [&str; 3] = ["e1", "e2", "e3"];
     let mut epochs = vec![(NAMES[0], from)];
@@ -1734,7 +1737,7 @@ fn a_first_row_within_the_hold_leaves_the_point_before_it_in_the_old_epoch() {
                     points
                         .iter()
                         .copied()
-                        .filter(|p| (ns(p.0) / S) % 5 == 0)
+                        .filter(|p| (ns(p.0) / S).is_multiple_of(5))
                         .collect()
                 };
                 let want = on_steps(&running);
