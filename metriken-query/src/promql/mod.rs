@@ -891,6 +891,11 @@ pub(crate) struct QueryEngine {
     /// The process groups among `source`'s recordings that a leaf reads per
     /// member (`streaming::per_source`); `None` when there are none.
     groups: Option<Arc<streaming::per_source::SourceGroups>>,
+    /// `source`'s recordings, each a part of its own, when there are several
+    /// and none forms a process group: where a function of a subquery finds
+    /// the sources whose rows start or stop (`epoch_starts`). `None` when
+    /// `groups` is set, which serves for it.
+    recordings: Option<Arc<streaming::per_source::SourceGroups>>,
 }
 
 /// Try to parse an optional stride (in seconds) from the trailing argument.
@@ -1347,6 +1352,21 @@ impl QueryEngine {
         Self {
             source,
             groups: None,
+            recordings: None,
+        }
+    }
+
+    /// An engine over `source`, whose recordings `recordings` lists, each a
+    /// part of its own, none of them a process group.
+    #[cfg_attr(not(feature = "archive"), allow(dead_code))]
+    pub(crate) fn with_recordings(
+        source: Arc<dyn DataSource>,
+        recordings: streaming::per_source::SourceGroups,
+    ) -> Self {
+        Self {
+            source,
+            groups: None,
+            recordings: Some(Arc::new(recordings)),
         }
     }
 
@@ -1368,6 +1388,7 @@ impl QueryEngine {
         Self {
             source,
             groups: Some(Arc::new(groups)),
+            recordings: None,
         }
     }
 
@@ -1391,6 +1412,7 @@ impl QueryEngine {
         QueryEngine {
             source: wrap(&self.source),
             groups: self.groups.as_ref().map(|g| Arc::new(g.wrapped(wrap))),
+            recordings: self.recordings.as_ref().map(|g| Arc::new(g.wrapped(wrap))),
         }
     }
 
@@ -1601,6 +1623,7 @@ impl QueryEngine {
         streaming::dispatch::try_streaming(
             &*self.source,
             self.groups.as_deref(),
+            self.recordings.as_deref(),
             expr,
             start,
             end,
@@ -2081,6 +2104,7 @@ impl QueryEngine {
                 streaming::dispatch::try_streaming_display(
                     &*self.source,
                     self.groups.as_deref(),
+                    self.recordings.as_deref(),
                     expr,
                     start,
                     end,

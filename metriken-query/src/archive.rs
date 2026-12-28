@@ -667,10 +667,21 @@ fn reached(plan: &Plan<'_>, query: &str) -> Result<QueryEngine, QueryError> {
                      archive was opened"
                 )))
             }
-            1 => singles.pop().expect("one"),
-            _ => Arc::new(RecordingsSource::new(singles)),
+            1 => return Ok(QueryEngine::new(singles.pop().expect("one"))),
+            _ => Arc::new(RecordingsSource::new(singles.clone())),
         };
-        return Ok(QueryEngine::new(source));
+        // Each recording a part of its own, for a function of a subquery to
+        // find where a source's rows start and stop.
+        let recordings = SourceGroups {
+            parts: singles
+                .iter()
+                .map(|s| Part::Single(Arc::clone(s)))
+                .collect(),
+            conflicts: Default::default(),
+            wholes: singles,
+            partial: false,
+        };
+        return Ok(QueryEngine::with_recordings(source, recordings));
     }
     let mut children: Vec<Arc<dyn DataSource>> = Vec::with_capacity(parts.len());
     let mut ordered: Vec<Part> = Vec::with_capacity(parts.len());
