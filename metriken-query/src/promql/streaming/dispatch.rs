@@ -2497,8 +2497,20 @@ where
     let open_range = range_ns.saturating_sub(1);
     // Where each source's rows start and stop, for the functions that read
     // a restart as the selector does: no increase across it.
-    let epochs = match (agg, call.func.name) {
-        (None, "rate" | "increase" | "irate") => epoch_starts(
+    // The first inner point of any series, and the last (its first past
+    // the grid's end, where there is one): an edge outside them splits
+    // nothing.
+    let first_point = series
+        .iter()
+        .filter_map(|(_, ts, ..)| ts.first().copied())
+        .min();
+    let last_point = series
+        .iter()
+        .zip(&next)
+        .filter_map(|((_, ts, ..), n)| n.map(|n| n.0).or(ts.last().copied()))
+        .max();
+    let epochs = match (agg, call.func.name, first_point.zip(last_point)) {
+        (None, "rate" | "increase" | "irate", Some(reach)) => epoch_starts(
             ctx,
             &over,
             (
@@ -2506,6 +2518,7 @@ where
                 inner_end.saturating_add(gap_ns).saturating_add(step_ns),
             ),
             gap_ns,
+            reach,
         ),
         _ => Vec::new(),
     };
@@ -2948,6 +2961,42 @@ struct EpochRows<'s> {
     hi: u64,
 }
 
+/// Whether every series `expr` gives comes from rows a selector reads: no
+/// `absent`, `vector`, `scalar` or `time`, and no date function without an
+/// argument (which reads the time).
+fn reads_only_rows(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(call) => {
+            let name = call.func.name;
+            let dated = matches!(
+                name,
+                "minute"
+                    | "hour"
+                    | "day_of_month"
+                    | "day_of_week"
+                    | "day_of_year"
+                    | "days_in_month"
+                    | "month"
+                    | "year"
+            );
+            !(name.starts_with("absent")
+                || matches!(name, "vector" | "scalar" | "time" | "pi")
+                || (dated && call.args.args.is_empty()))
+                && call.args.args.iter().all(|a| reads_only_rows(a))
+        }
+        Expr::Aggregate(a) => reads_only_rows(&a.expr),
+        Expr::Unary(u) => reads_only_rows(&u.expr),
+        Expr::Binary(b) => reads_only_rows(&b.lhs) && reads_only_rows(&b.rhs),
+        Expr::Paren(p) => reads_only_rows(&p.expr),
+        Expr::Subquery(sq) => reads_only_rows(&sq.expr),
+        Expr::VectorSelector(_)
+        | Expr::MatrixSelector(_)
+        | Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_) => true,
+        Expr::Extension(_) => false,
+    }
+}
+
 /// Whether the inner expression `expr` gives each series from the rows of
 /// one process alone: only selectors, subqueries and functions of one
 /// vector argument (range functions, instant functions, `label_replace`,
@@ -3024,6 +3073,17 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// where another source's is larger) is not split. When an evaluation
 /// fails, every series is taken as fed.
 ///
+/// An edge with no inner point of any series on its far side (`reach`, the
+/// first inner point and the last, the first past the grid's end included)
+/// splits nothing and is left out: a start at or before the first inner
+/// point, a stop after the last; its first rows are not read. So is a stop
+/// after which no source has a row, when every series the inner expression
+/// gives comes from rows ([`reads_only_rows`]): an inner point after it
+/// still reads the epoch's rows (`max_over_time(c[30s:5s])` holds them), so
+/// the epoch's part runs on to its end. So the start and end of every
+/// source's rows together (a query over a whole recording) cost no
+/// evaluation.
+///
 /// The inner expression is evaluated again only around the edges: over
 /// `gap_ns` either side of each edge's first inner point, windows that come
 /// within a lookback of each other read as one, each from the lookback
@@ -3045,7 +3105,9 @@ fn epoch_starts(
     over: &InnerOver<'_>,
     (from, to): (u64, u64),
     gap_ns: u64,
+    reach: (u64, u64),
 ) -> Vec<Restart> {
+    let (first_point, last_point) = reach;
     let Some(groups) = ctx.recordings else {
         return Vec::new();
     };
@@ -3084,16 +3146,16 @@ fn epoch_starts(
                 Some(acc.map_or((t, t), |(a, b)| (a.min(t), b.max(t))))
             })
     };
-    // Whether `epoch` holds a row in `[lo, hi]`, read from `lo` forward in
+    // The earliest row of `epoch` in `[lo, hi]`, read from `lo` forward in
     // spans of a step (at least a second) at first, four times wider each
     // time.
-    let any_forward = |epoch: &EpochRows<'_>, lo: u64, hi: u64| -> bool {
+    let first_forward = |epoch: &EpochRows<'_>, lo: u64, hi: u64| -> Option<u64> {
         let mut span = step_ns.max(1_000_000_000);
         let mut a = lo;
         while a <= hi {
             let b = a.saturating_add(span).min(hi);
-            if bounds(epoch, a, b).is_some() {
-                return true;
+            if let Some((first, _)) = bounds(epoch, a, b) {
+                return Some(first);
             }
             if b == hi {
                 break;
@@ -3101,7 +3163,7 @@ fn epoch_starts(
             a = b + 1;
             span = span.saturating_mul(4);
         }
-        false
+        None
     };
     // The latest row of `epoch` in `[lo, hi]`, read from `hi` back in
     // widening spans.
@@ -3130,6 +3192,8 @@ fn epoch_starts(
     // Each edge: its process group's index among the parts, the edge, and
     // its first inner point.
     let mut found: Vec<(usize, Edge, u64)> = Vec::new();
+    // Each part's latest row of the counters.
+    let mut latests: Vec<u64> = Vec::new();
     for (index, part) in groups.parts.iter().enumerate() {
         let holds = |source: &dyn DataSource| {
             let held = source.counter_names();
@@ -3192,40 +3256,57 @@ fn epoch_starts(
                 counter_hold(&sources, &names, step_ns)
             }
         };
+        // The part's latest row of the counters, `u64::MAX` when it has one
+        // past `to`.
+        let mut latest = 0;
         for (k, epoch) in epochs.iter().enumerate() {
-            if epoch.lo > to || epoch.hi < from {
+            if epoch.hi < from {
                 continue;
             }
-            // Its first rows, unless it has one at or before `from`. Each
+            if epoch.lo > to {
+                latest = u64::MAX;
+                continue;
+            }
+            // Its first rows, unless it has one at or before `from`, or its
+            // first inner point is at or before every series' first. Each
             // series' first row is read up to a hold past `to`, so a series
             // whose first row is past `to` is not split at another's.
-            if !(epoch.lo <= from && any_forward(epoch, epoch.lo, from.min(epoch.hi))) {
-                let read_from = epoch.lo.max(from);
-                let mut firsts: Vec<(crate::labels::Labels, u64)> = Vec::new();
-                for &(source, a, b) in &epoch.sources {
-                    for (labels, ts) in
-                        rows(source, read_from.max(a), b.min(to.saturating_add(hold)))
-                    {
-                        match firsts.iter_mut().find(|(l, _)| *l == labels) {
-                            Some(entry) => entry.1 = entry.1.min(ts[0]),
-                            None => firsts.push((labels, ts[0])),
+            let before =
+                epoch.lo <= from && first_forward(epoch, epoch.lo, from.min(epoch.hi)).is_some();
+            let read_from = epoch.lo.max(from);
+            let first = match before {
+                true => None,
+                false => first_forward(epoch, read_from, epoch.hi.min(to)),
+            };
+            if let Some(first) = first {
+                let at = first.div_ceil(step_ns).saturating_mul(step_ns);
+                if first_point < at {
+                    let mut firsts: Vec<(crate::labels::Labels, u64)> = Vec::new();
+                    for &(source, a, b) in &epoch.sources {
+                        for (labels, ts) in
+                            rows(source, read_from.max(a), b.min(to.saturating_add(hold)))
+                        {
+                            match firsts.iter_mut().find(|(l, _)| *l == labels) {
+                                Some(entry) => entry.1 = entry.1.min(ts[0]),
+                                None => firsts.push((labels, ts[0])),
+                            }
                         }
                     }
-                }
-                if let Some(first) = firsts.iter().map(|(_, t)| *t).min().filter(|t| *t <= to) {
-                    let at = first.div_ceil(step_ns).saturating_mul(step_ns);
                     found.push((index, Edge::Start(firsts), at));
                 }
             }
             // Its last row, when no row of the source follows within the
             // hold.
-            let Some(last) = last_back(epoch, epoch.lo.max(from), epoch.hi.min(to)) else {
-                continue;
-            };
-            if last < epoch.hi && any_forward(epoch, last + 1, epoch.hi) {
+            let last = last_back(epoch, read_from, epoch.hi.min(to));
+            let after = last.map_or(to, |l| l).saturating_add(1);
+            if after <= epoch.hi && first_forward(epoch, after, epoch.hi).is_some() {
+                latest = u64::MAX;
                 continue;
             }
-            let after = last.saturating_add(1);
+            let Some(last) = last else {
+                continue;
+            };
+            latest = latest.max(last);
             let until = last.saturating_add(hold);
             if epochs[k + 1..]
                 .iter()
@@ -3234,8 +3315,17 @@ fn epoch_starts(
                 continue;
             }
             let at = (last / step_ns).saturating_add(1).saturating_mul(step_ns);
-            found.push((index, Edge::Stop(last), at));
+            if last_point >= at {
+                found.push((index, Edge::Stop(last), at));
+            }
         }
+        latests.push(latest);
+    }
+    // A stop after which no source has a row splits nothing a later row
+    // reads, unless the inner expression gives series of no row.
+    let latest = latests.into_iter().max().unwrap_or(0);
+    if reads_only_rows(over.expr) {
+        found.retain(|(_, edge, _)| !matches!(edge, Edge::Stop(last) if *last >= latest));
     }
     if found.is_empty() {
         return Vec::new();
