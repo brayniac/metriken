@@ -3241,22 +3241,7 @@ fn epoch_starts(
     if found.is_empty() {
         return Vec::new();
     }
-    // Windows `gap_ns` either side of each edge's first inner point, in
-    // order, those within a lookback of each other merged.
-    let merge = |mut ats: Vec<u64>| -> Vec<(u64, u64)> {
-        ats.sort_unstable();
-        let mut list: Vec<(u64, u64)> = Vec::new();
-        for at in ats {
-            let window = (at.saturating_sub(gap_ns), at.saturating_add(gap_ns));
-            match list.last_mut() {
-                Some(last) if window.0 <= last.1.saturating_add(over.lookback) => {
-                    last.1 = last.1.max(window.1)
-                }
-                _ => list.push(window),
-            }
-        }
-        list
-    };
+    let merge = |ats: Vec<u64>| merge_windows(ats, gap_ns, over.lookback);
     // Each group's windows.
     let mut indices: Vec<usize> = found.iter().map(|(i, ..)| *i).collect();
     indices.sort_unstable();
@@ -3272,7 +3257,6 @@ fn epoch_starts(
             (i, merge(ats))
         })
         .collect();
-    let window_of = |list: &[(u64, u64)], at: u64| list[list.partition_point(|(_, b)| *b < at)];
     // The parts `keep` keeps, their members read without recording their
     // rows for the conflicts the query reports.
     let read = |keep: &dyn Fn(usize) -> bool| SourceGroups {
@@ -3345,7 +3329,7 @@ fn epoch_starts(
         // Each group's own series, over each of its windows.
         let mut alone: Evaluated = Default::default();
         for (index, edge, at) in found {
-            let window = window_of(list_of(index), at);
+            let window = window_at(list_of(index), at);
             let only = alone
                 .entry((index, window))
                 .or_insert_with(|| points(&read(&|k| k == index), window));
@@ -3366,9 +3350,9 @@ fn epoch_starts(
     let mut all: std::collections::HashMap<(u64, u64), Option<Points>> = Default::default();
     let mut rest: Evaluated = Default::default();
     for (index, edge, at) in found {
-        let span = window_of(&shared, at);
+        let span = window_at(&shared, at);
         let all = all.entry(span).or_insert_with(|| points(&everything, span));
-        let window = window_of(list_of(index), at);
+        let window = window_at(list_of(index), at);
         let rest = rest
             .entry((index, window))
             .or_insert_with(|| points(&read(&|k| k != index), window));
@@ -3390,6 +3374,29 @@ fn epoch_starts(
         out.push(Restart { edge, fed });
     }
     out
+}
+
+/// Windows `gap_ns` either side of each of `ats`, in order, those within
+/// `lookback` of each other merged into one.
+fn merge_windows(mut ats: Vec<u64>, gap_ns: u64, lookback: u64) -> Vec<(u64, u64)> {
+    ats.sort_unstable();
+    let mut list: Vec<(u64, u64)> = Vec::new();
+    for at in ats {
+        let window = (at.saturating_sub(gap_ns), at.saturating_add(gap_ns));
+        match list.last_mut() {
+            Some(last) if window.0 <= last.1.saturating_add(lookback) => {
+                last.1 = last.1.max(window.1)
+            }
+            _ => list.push(window),
+        }
+    }
+    list
+}
+
+/// The window of `windows` ([`merge_windows`] of a list holding `at`) that
+/// holds `at`.
+fn window_at(windows: &[(u64, u64)], at: u64) -> (u64, u64) {
+    windows[windows.partition_point(|(_, b)| *b < at)]
 }
 
 /// The hold of a bare counter of `names` inside a subquery of step
@@ -5668,5 +5675,23 @@ mod depth_tests {
             let expr = promql_parser::parser::parse(query).unwrap();
             assert_eq!(join_depth(&expr), depth, "{query}");
         }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{merge_windows, window_at};
+
+    /// Edges whose windows come within a lookback of each other are read
+    /// as one window, and others apart; each edge reads the window holding
+    /// it.
+    #[test]
+    fn windows_within_a_lookback_merge() {
+        let windows = merge_windows(vec![500, 100, 260, 1000], 60, 40);
+        assert_eq!(windows, vec![(40, 320), (440, 560), (940, 1060)]);
+        assert_eq!(window_at(&windows, 100), (40, 320));
+        assert_eq!(window_at(&windows, 260), (40, 320));
+        assert_eq!(window_at(&windows, 500), (440, 560));
+        assert_eq!(window_at(&windows, 1000), (940, 1060));
     }
 }

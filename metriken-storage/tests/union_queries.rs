@@ -1904,6 +1904,61 @@ fn two_restarts_far_apart_each_split_what_they_feed() {
     }
 }
 
+/// Neither a gap inside one producer epoch nor the end of a partial copy
+/// of a source is where its rows stop: with host a's rows missing for 12 s
+/// at 10:05 inside its one epoch, and with each source beside a copy of
+/// its rows from 10:03 to 10:07, `rate`, `increase` and `irate` of
+/// `cpu_cycles{host="a"}[1m:5s]` and of `sum(cpu_cycles)[1m:5s]` give the
+/// points they give over a alone, or over the sources without the copies.
+#[test]
+fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let whole = (at(10, 0, 0), at(10, 10, 0));
+    let gappy = || host_spec("a", 0.0, whole, &[], (None, Some((r - S, r + 12 * S))));
+    let b = || host_spec("b", 1.3, whole, &[at(10, 4, 0)], (None, None));
+    let alone = archive(dir.path(), "alone", &[gappy()]);
+    let beside = archive(dir.path(), "beside", &[gappy(), b()]);
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    for f in ["rate", "increase", "irate"] {
+        let query = format!("{f}(cpu_cycles{{host=\"a\"}}[1m:5s])");
+        for path in [Path_::Batched, Path_::PerSeries] {
+            let want = by_labels(&alone, &query, window, path);
+            assert!(!want.is_empty(), "{query}");
+            assert_eq!(
+                by_labels(&beside, &query, window, path),
+                want,
+                "{query} ({path:?})"
+            );
+        }
+    }
+    let plain = dir.path().join("plain.dendro");
+    write(
+        &plain,
+        &[host_spec("a", 0.0, whole, &[r], (None, None)), b()],
+    );
+    let copied = dir.path().join("copied.dendro");
+    combine(
+        &copied,
+        &[(&plain, None), (&plain, Some((at(10, 3, 0), at(10, 7, 0))))],
+    );
+    let (plain, copied) = (open(&plain), open(&copied));
+    for f in ["rate", "increase", "irate"] {
+        for inner in ["cpu_cycles{host=\"b\"}", "sum(cpu_cycles)"] {
+            let query = format!("{f}({inner}[1m:5s])");
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let want = by_labels(&plain, &query, window, path);
+                assert!(!want.is_empty(), "{query}");
+                assert_eq!(
+                    by_labels(&copied, &query, window, path),
+                    want,
+                    "{query} ({path:?})"
+                );
+            }
+        }
+    }
+}
+
 /// 40 sources restarting 3 s apart from 10:04: `rate`, `increase` and
 /// `irate` of `cpu_cycles[1m:5s]` and `rate` of `sum by (zone)
 /// (cpu_cycles)[1m:5s]` give the 7-minute range's points as instants every
