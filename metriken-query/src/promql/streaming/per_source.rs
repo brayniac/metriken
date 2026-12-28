@@ -160,9 +160,9 @@ pub(crate) struct SourceGroups {
     pub wholes: Vec<Arc<dyn DataSource>>,
     /// Whether a leaf no part holds as the kind it reads (a bare counter
     /// inside a subquery) reads `wholes` one by one rather than the query's
-    /// source. Set by `epoch_starts`, whose evaluations leave a process
-    /// group out of `parts`; a metric only that group holds then gives no
-    /// series.
+    /// source. Set by `epoch_starts` on each evaluation it runs: over every
+    /// part, over every part but one process group (where a metric only
+    /// that group holds then gives no series), and over one group alone.
     pub partial: bool,
 }
 

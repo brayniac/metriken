@@ -2368,11 +2368,10 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 ///   value does not depend on where the query starts or ends. At the
 ///   multiples of `step`, over a counter with a sample at each, when
 ///   `range` is a multiple of `step`, they equal the selector's
-///   `rate(c[range])`. Across a producer restart of a source the series
-///   reads ([`series_epochs`]), each epoch's inner points are a counter of
-///   their own, from the first at or after the epoch's first row
-///   ([`epoch_runs`]), and `increase` sums each one's increase within the
-///   window.
+///   `rate(c[range])`. Where the rows of a source feeding the series start
+///   or stop ([`epoch_starts`], [`series_epochs`]), the inner points on
+///   either side are a counter of their own ([`epoch_runs`]), and
+///   `increase` sums each one's increase within the window.
 /// - `irate` is the rate between the last two inner points in
 ///   `(t − range, t]`, a decrease a reset ([`ValuesIrate`]).
 /// - `deriv` is the least-squares slope of the inner points in
@@ -2496,8 +2495,8 @@ where
     // `(t − range, t]`: a window of `range` less a nanosecond, both ends
     // included.
     let open_range = range_ns.saturating_sub(1);
-    // The producer epochs after a source's first, for the functions that
-    // read a restart as the selector does: no increase across it.
+    // Where each source's rows start and stop, for the functions that read
+    // a restart as the selector does: no increase across it.
     let epochs = match (agg, call.func.name) {
         (None, "rate" | "increase" | "irate") => epoch_starts(
             ctx,
@@ -2527,9 +2526,9 @@ where
                     .last()
                     .is_none_or(|last| n.0.saturating_sub(*last) <= gap_ns)
             });
-            // Where the restarts of the sources this series reads take
-            // effect, and the next inner point when it is in a later epoch
-            // than the last: neither `rate` nor `irate` reads across it.
+            // Where the rows of the sources this series reads start or stop,
+            // and the next inner point when it is in a later part than the
+            // last: neither `rate` nor `irate` reads across it.
             let epochs = series_epochs(&epochs, &labels);
             let next_epoch = next.filter(|n| {
                 timestamps.last().is_some_and(|l| {
@@ -3443,10 +3442,11 @@ fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u6
 }
 
 /// The run `[i, j)` of `timestamps` split at each of `epochs` (in order)
-/// inside it, each the first row of a producer epoch ([`series_epochs`]):
-/// a part starts at the first point at or after one that is after the
-/// run's first point. An inner point before an epoch's first row reads the
-/// epoch before, even after the epoch's `from_ts`.
+/// inside it, each where a source's rows start or stop
+/// ([`series_epochs`]): a part starts at the first point at or after one
+/// that is after the run's first point. An inner point before an epoch's
+/// first row reads the epoch before, even after the epoch's `from_ts`,
+/// unless that epoch's rows stopped before it.
 fn epoch_runs(timestamps: &[u64], (i, j): (usize, usize), epochs: &[u64]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = i;
@@ -3615,10 +3615,10 @@ impl PartIncrease {
 /// Only the query's points from `from` to `to` (both included) are given.
 ///
 /// With `hold_end` (the series' data ends at its last inner point, or a
-/// producer restart follows it), a point after the last inner point and
+/// source's rows start or stop after it), a point after the last inner point and
 /// before `hold_end` holds the value at it, the rate over
 /// `[last − range, last]`; from `hold_end` there is none. That is a step
-/// past the last inner point, or where the part after a restart takes over
+/// past the last inner point, or where the part after the edge takes over
 /// ([`epoch_switch`]) if that is sooner.
 /// Without `hold_end`, the last point is the series' first inner point past the
 /// grid's end; the right edge reads it and no query point is after it. This
