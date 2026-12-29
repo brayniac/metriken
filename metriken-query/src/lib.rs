@@ -154,8 +154,7 @@
 //!   without the producer, a metric only it holds gives no series. So for
 //!   an aggregation or a binary operator the work grows with the number of
 //!   producers whose rows start or stop in the query times the number of
-//!   sources, with no bound, and the values do not depend on the query's
-//!   length.
+//!   sources, with no bound.
 //!   So a series of `c` is split at its own source's edges, one of
 //!   `sum(c)` at every source's, one of `sum by (zone) (c)` at those of the
 //!   sources in its zone, one of `sum(c{k="a"}) + sum(c{k="b"})` at a's and
