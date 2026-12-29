@@ -2965,6 +2965,42 @@ struct EpochRows<'s> {
     hi: u64,
 }
 
+/// Whether every series `expr` gives comes from rows a selector reads: no
+/// `absent`, `vector`, `scalar` or `time`, and no date function without an
+/// argument (which reads the time).
+fn reads_only_rows(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(call) => {
+            let name = call.func.name;
+            let dated = matches!(
+                name,
+                "minute"
+                    | "hour"
+                    | "day_of_month"
+                    | "day_of_week"
+                    | "day_of_year"
+                    | "days_in_month"
+                    | "month"
+                    | "year"
+            );
+            !(name.starts_with("absent")
+                || matches!(name, "vector" | "scalar" | "time" | "pi")
+                || (dated && call.args.args.is_empty()))
+                && call.args.args.iter().all(|a| reads_only_rows(a))
+        }
+        Expr::Aggregate(a) => reads_only_rows(&a.expr),
+        Expr::Unary(u) => reads_only_rows(&u.expr),
+        Expr::Binary(b) => reads_only_rows(&b.lhs) && reads_only_rows(&b.rhs),
+        Expr::Paren(p) => reads_only_rows(&p.expr),
+        Expr::Subquery(sq) => reads_only_rows(&sq.expr),
+        Expr::VectorSelector(_)
+        | Expr::MatrixSelector(_)
+        | Expr::NumberLiteral(_)
+        | Expr::StringLiteral(_) => true,
+        Expr::Extension(_) => false,
+    }
+}
+
 /// Whether the inner expression `expr` gives each series from the rows of
 /// one process alone: only selectors, subqueries and functions of one
 /// vector argument (range functions, instant functions, `label_replace`,
@@ -3055,7 +3091,16 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// expression of selectors, subqueries and functions of one vector
 /// argument ([`one_process_shape`]) gives each series from one process's
 /// rows, so a stop splits none of them (the series ends, or its own
-/// expression holds the last values) and is left out too.
+/// expression holds the last values) and is left out too. So is a stop at
+/// or after every source's last row, when every series the inner
+/// expression gives comes from rows ([`reads_only_rows`]): an inner point
+/// after it reads only rows held from before it, and the stopped source's
+/// are held as long as any (the inner expression reads every source back
+/// as far), so no point of a series agrees without the source. So the end
+/// of every source's rows together (a query over a whole recording) costs
+/// no evaluation. An inner expression that reads one source's rows back
+/// further than another's could split after such a stop, and is not split
+/// there.
 ///
 /// The inner expression is evaluated again only around the edges: over
 /// `gap_ns` either side of each edge's first inner point (after a stop,
@@ -3218,6 +3263,9 @@ fn epoch_starts(
     // Each edge: its process group's index among the parts, the edge, its
     // first inner point, and the window its evaluations cover.
     let mut found: Vec<(usize, Edge, u64, (u64, u64))> = Vec::new();
+    // Each part's latest row of the counters, `u64::MAX` when it has one
+    // past `to`.
+    let mut latests: Vec<u64> = Vec::new();
     for (index, part) in groups.parts.iter().enumerate() {
         let holds = |source: &dyn DataSource| {
             let held = source.counter_names();
@@ -3280,8 +3328,13 @@ fn epoch_starts(
                 counter_hold(&sources, &names, step_ns)
             }
         };
+        let mut latest = 0;
         for (k, epoch) in epochs.iter().enumerate() {
-            if epoch.hi < from || epoch.lo > to {
+            if epoch.hi < from {
+                continue;
+            }
+            if epoch.lo > to {
+                latest = u64::MAX;
                 continue;
             }
             // Its first rows, unless it has one at or before `from`, or each
@@ -3328,11 +3381,13 @@ fn epoch_starts(
             let last = last_back(epoch, read_from, epoch.hi.min(to));
             let after = last.unwrap_or(to).saturating_add(1);
             if after <= epoch.hi && first_forward(epoch, after, epoch.hi).is_some() {
+                latest = u64::MAX;
                 continue;
             }
             let Some(last) = last else {
                 continue;
             };
+            latest = latest.max(last);
             let until = last.saturating_add(hold);
             if epochs[k + 1..]
                 .iter()
@@ -3352,6 +3407,16 @@ fn epoch_starts(
                 found.push((index, Edge::Stop(last), at, window));
             }
         }
+        latests.push(latest);
+    }
+    // A stop at or after every source's last row splits nothing when every
+    // inner series comes from rows: each inner point after it reads rows
+    // held from before it, the stopped source's as long as any other's, so
+    // the evaluation without the source agrees at none of the series'
+    // points.
+    let latest = latests.into_iter().max().unwrap_or(0);
+    if reads_only_rows(over.expr) {
+        found.retain(|(_, edge, ..)| !matches!(edge, Edge::Stop(last) if *last >= latest));
     }
     if found.is_empty() {
         return Vec::new();
