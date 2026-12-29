@@ -639,20 +639,25 @@ impl ParquetBuilder {
             .collect();
         let inner = Arc::new(MultiParquetSource { files: files? });
         let ds: Arc<dyn DataSource> = inner.clone();
-        let engine = match inner.files.len() {
-            1 => QueryEngine::new(ds),
-            // Each file a part of its own, under its labels, for a function
-            // of a subquery to find where a file's rows start and stop, as
-            // an archive's recordings are.
+        // The files by label set, in the order each set first appears: the
+        // files given one label set (or none) are one source, such as slices
+        // of one recording, and each distinct label set a source of its own.
+        let mut by_labels: Vec<(&Labels, Vec<(Arc<dyn DataSource>, Labels)>)> = Vec::new();
+        for file in &inner.files {
+            match by_labels.iter_mut().find(|(labels, _)| **labels == file.1) {
+                Some((_, files)) => files.push(file.clone()),
+                None => by_labels.push((&file.1, vec![file.clone()])),
+            }
+        }
+        let engine = match by_labels.len() {
+            0 | 1 => QueryEngine::new(ds),
+            // Each label set a part of its own, for a function of a
+            // subquery to find where a source's rows start and stop, as an
+            // archive's recordings are.
             _ => {
-                let singles: Vec<Arc<dyn DataSource>> = inner
-                    .files
-                    .iter()
-                    .map(|file| {
-                        Arc::new(MultiParquetSource {
-                            files: vec![file.clone()],
-                        }) as Arc<dyn DataSource>
-                    })
+                let singles: Vec<Arc<dyn DataSource>> = by_labels
+                    .into_iter()
+                    .map(|(_, files)| Arc::new(MultiParquetSource { files }) as Arc<dyn DataSource>)
                     .collect();
                 let recordings = SourceGroups {
                     parts: singles
@@ -1051,6 +1056,74 @@ mod tests {
                     assert!(v <= limit, "{name}: {query}: {v} at {t}");
                 }
             }
+        }
+    }
+
+    /// One recording's rows of a counter `c` from `from` to `to` seconds,
+    /// each second, rising by 400 to 1600 a second.
+    fn recording_slice(from: u64, to: u64) -> Vec<u8> {
+        let ts: Vec<u64> = (from..=to).map(|s| s * 1_000_000_000).collect();
+        let vals: Vec<u64> = (from..=to)
+            .map(|s| 1_000_000_000_000 + s * 1000 + (s % 7) * 100)
+            .collect();
+        build_table(vec![
+            (
+                Field::new("timestamp", DataType::UInt64, false),
+                Arc::new(UInt64Array::from(ts)) as ArrayRef,
+            ),
+            (
+                counter_field("c"),
+                Arc::new(UInt64Array::from(vals)) as ArrayRef,
+            ),
+        ])
+    }
+
+    /// Two consecutive slices of one recording (1 s to 302 s and 303 s to
+    /// 600 s), given no labels or the same labels, are one source: a
+    /// function of a subquery reads them as the whole file, with no split
+    /// where the first slice's rows stop and the second's start.
+    #[test]
+    fn slices_of_one_recording_are_one_source() {
+        let whole = ParquetBuilder::new()
+            .bytes(recording_slice(1, 600))
+            .build()
+            .unwrap();
+        let host = || Labels::from(&[("host", "a")][..]);
+        let unlabeled = ParquetBuilder::new()
+            .bytes(recording_slice(1, 302))
+            .bytes(recording_slice(303, 600))
+            .build()
+            .unwrap();
+        let labeled = ParquetBuilder::new()
+            .bytes_labeled(recording_slice(1, 302), host())
+            .bytes_labeled(recording_slice(303, 600), host())
+            .build()
+            .unwrap();
+        let labeled_whole = ParquetBuilder::new()
+            .bytes_labeled(recording_slice(1, 600), host())
+            .build()
+            .unwrap();
+        let points = |reader: &ParquetReader, query: &str| -> Vec<(f64, f64)> {
+            let QueryResult::Matrix { result, .. } =
+                reader.query_range(query, 120.0, 500.0, 1.0).unwrap()
+            else {
+                panic!("{query}: not a matrix");
+            };
+            result
+                .iter()
+                .flat_map(|s| s.values.iter().copied())
+                .collect()
+        };
+        for f in ["rate", "increase", "irate"] {
+            let query = format!("{f}(sum(c)[1m:5s])");
+            let want = points(&whole, &query);
+            assert!(want.len() > 300, "{query}: {} points", want.len());
+            assert_eq!(points(&unlabeled, &query), want, "{query}, no labels");
+            assert_eq!(
+                points(&labeled, &query),
+                points(&labeled_whole, &query),
+                "{query}, labelled alike"
+            );
         }
     }
 
