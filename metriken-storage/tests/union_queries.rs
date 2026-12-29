@@ -2104,6 +2104,279 @@ fn a_stop_of_every_source_splits_only_a_series_of_no_row() {
     }
 }
 
+/// A source of `cpu_cycles{host, cpu}` (`cpu` 0 and 1) counting at varying
+/// rates ([`varying`], `phase`), with rows every `every` from `offset`
+/// past 10:00 to 10:10. With `restart`, `(r, down, late)`: its producer
+/// restarts at `r`, its rows stop from `r` to `r + down`, and `cpu="1"` has
+/// no row from `r` to `r + late` (at least `down`). The counters start
+/// again from 5e12 and 1.67e12, below the 1e13 and 3.3e12 before.
+fn cpu_host_spec(
+    host: &'static str,
+    phase: f64,
+    (offset, every): (u64, u64),
+    restart: Option<(u64, u64, u64)>,
+) -> Spec {
+    let from = at(10, 0, 0) + offset;
+    let mut epochs = vec![("e1", from)];
+    if let Some((r, ..)) = restart {
+        epochs.push(("e2", r));
+    }
+    let read = move |ts: u64| {
+        let (base, start) = match restart {
+            Some((r, ..)) if ts >= r => (5_000_000_000_000, r),
+            _ => (10_000_000_000_000, from),
+        };
+        let mut counters = vec![("cpu_cycles/cpu=0", base + varying(ts - start, phase))];
+        if restart.is_none_or(|(r, _, late)| ts < r || ts >= r + late) {
+            counters.push((
+                "cpu_cycles/cpu=1",
+                base / 3 + varying(ts - start, phase + 0.7),
+            ));
+        }
+        Read {
+            counters,
+            gauges: vec![("g", 1)],
+            histograms: Vec::new(),
+            window: MS,
+        }
+    };
+    let rows = rows(from, at(10, 10, 0), every)
+        .into_iter()
+        .filter(|t| restart.is_none_or(|(r, down, _)| *t < r || *t >= r + down))
+        .collect();
+    spec(&[("host", host)], &epochs, rows, read)
+}
+
+/// `series`' points of host `host`.
+fn of_host(series: &BTreeMap<Labels, Vec<(f64, f64)>>, host: &str) -> Vec<(f64, f64)> {
+    let mut of = series
+        .iter()
+        .filter(|(l, _)| l.get("host").is_some_and(|h| h == host));
+    let (_, points) = of
+        .next()
+        .unwrap_or_else(|| panic!("no series of host {host}"));
+    assert!(of.next().is_none(), "two series of host {host}");
+    points.clone()
+}
+
+/// `got` and `want` have points at the same times, of the same values to
+/// within 1e-9 of each.
+fn assert_points_close(got: &[(f64, f64)], want: &[(f64, f64)], what: &str) {
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * w.abs().max(1.0);
+    let at_s = |t: f64| (ns(t) - at(10, 0, 0)) / S;
+    for (g, w) in got.iter().zip(want) {
+        assert!(
+            g.0 == w.0 && close(g.1, w.1),
+            "{what}: {:?} at +{}s against {:?} at +{}s",
+            g.1,
+            at_s(g.0),
+            w.1,
+            at_s(w.0)
+        );
+    }
+    assert_eq!(got.len(), want.len(), "{what}: the number of points");
+}
+
+/// Hosts a, b and c with rows off the step grid (every 7 s from 10:00, and
+/// every second at 370 ms past it); a restarts at 10:05:00 and c at
+/// 10:06:30, each with its rows stopped for 12 s, and b never restarts. A
+/// restart is found to feed a series by evaluating the inner expression
+/// with and without its source over one span, so host b's series of `rate`
+/// and `irate` of `sum by (host) (...)[1m:5s]` is the same as over the
+/// same archive with no restart, and each instant from 10:04 to 10:08:20
+/// gives the 10:02 to 10:09 range's point.
+#[test]
+fn a_restart_leaves_another_hosts_series_alone_with_rows_off_the_grid() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ra, rc) = (at(10, 5, 0), at(10, 6, 30));
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    for (name, rows) in [("seven", (0, 7 * S)), ("offset", (370 * MS, S))] {
+        let specs = |restarts: bool| {
+            vec![
+                cpu_host_spec("a", 0.0, rows, restarts.then_some((ra, 12 * S, 12 * S))),
+                cpu_host_spec("b", 1.0, rows, None),
+                cpu_host_spec("c", 2.0, rows, restarts.then_some((rc, 12 * S, 12 * S))),
+            ]
+        };
+        let with = archive(dir.path(), &format!("{name}-with"), &specs(true));
+        let without = archive(dir.path(), &format!("{name}-without"), &specs(false));
+        for query in [
+            "rate(sum by (host) (rate(cpu_cycles[1m]))[1m:5s])",
+            "irate(sum by (host) (rate(cpu_cycles[1m]))[1m:5s])",
+            "rate(sum by (host) (irate(cpu_cycles[10s]))[1m:5s])",
+        ] {
+            for path in [Path_::Batched, Path_::PerSeries] {
+                let got = of_host(&by_labels(&with, query, window, path), "b");
+                let want = of_host(&by_labels(&without, query, window, path), "b");
+                assert!(!want.is_empty(), "{name}: {query}");
+                assert_points_close(
+                    &got,
+                    &want,
+                    &format!("{name}: {query} ({path:?}), host b with and without restarts"),
+                );
+            }
+            let full = of_host(&by_labels(&with, query, window, Path_::Batched), "b");
+            let mut t = at(10, 4, 0);
+            while t <= at(10, 8, 20) {
+                let got: Vec<(f64, f64)> = instant_by_labels(&with, query, t)
+                    .into_iter()
+                    .filter(|(l, _)| l.get("host").is_some_and(|h| h == "b"))
+                    .map(|(_, p)| p)
+                    .collect();
+                let want: Vec<(f64, f64)> = full.iter().copied().filter(|p| ns(p.0) == t).collect();
+                assert_points_close(
+                    &got,
+                    &want,
+                    &format!("{name}: {query}, host b at +{}s", (t - at(10, 0, 0)) / S),
+                );
+                t += S;
+            }
+        }
+    }
+}
+
+/// Host a leaving at 10:05 (no row after it) and host b at 10:06. A series
+/// of one source has nothing else reading on into it, so a's stop splits
+/// none of `rate(max_over_time(cpu_cycles{cpu="0"}[30s:5s])[1m:5s])`:
+/// its series holds a's last values for 30 s past the stop and gives the
+/// same points whether or not b has rows after 10:05. Under `sum by (host)`
+/// of it no inner point of a's series stops reading a's epoch before it
+/// ends, so nothing is split there either.
+#[test]
+fn a_stop_leaves_a_series_of_one_source_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let ra = at(10, 5, 0);
+    let leaving = |b_until: u64| {
+        let a = cpu_host_spec("a", 0.0, (0, S), None);
+        let b = cpu_host_spec("b", 1.3, (0, S), None);
+        let mut a = a;
+        a.rows.retain(|t| *t < ra);
+        let mut b = b;
+        b.rows.retain(|t| *t < b_until);
+        vec![a, b]
+    };
+    let late = archive(dir.path(), "late", &leaving(at(10, 6, 0)));
+    let early = archive(dir.path(), "early", &leaving(ra));
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    for query in [
+        "rate(max_over_time(cpu_cycles{cpu=\"0\"}[30s:5s])[1m:5s])",
+        "rate(sum by (host) (max_over_time(cpu_cycles[30s:5s]))[1m:5s])",
+    ] {
+        for path in [Path_::Batched, Path_::PerSeries] {
+            let got = of_host(&by_labels(&late, query, window, path), "a");
+            let want = of_host(&by_labels(&early, query, window, path), "a");
+            assert_points_close(
+                &got,
+                &want,
+                &format!("{query} ({path:?}), host a with and without b's later rows"),
+            );
+            // A point each second from 10:04:55 to 10:05:29: the held part
+            // runs on.
+            let held = got
+                .iter()
+                .filter(|p| (ra - 5 * S..ra + 30 * S).contains(&ns(p.0)))
+                .count();
+            assert_eq!(held, 35, "{query} ({path:?})");
+        }
+        assert_shorter_queries_agree(
+            &late,
+            query,
+            ((ra - 10 * S, ra + 70 * S), 1),
+            ((ra - 60 * S, ra + 60 * S), 30),
+        );
+    }
+}
+
+/// Host a restarting at 10:05 with its rows stopped for 60 s, and host a
+/// leaving at 10:05, beside b. `sum(max_over_time(cpu_cycles[30s:5s]))`
+/// holds a's last value for 30 s past its last row and then drops by it; the
+/// stop splits the sum where that value no longer counts (where the inner
+/// expression evaluated without a agrees with it), so the drop is no reset:
+/// no point of `rate` of it is above the peak over the same hosts with no
+/// restart. The same holds for `sum(rate(cpu_cycles[1m]))`, and instants
+/// and short ranges give the 10:02 to 10:09 range's points.
+#[test]
+fn a_stop_splits_a_sum_where_the_held_value_drops_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let whole = (at(10, 0, 0), at(10, 10, 0));
+    let b = || host_spec("b", 1.3, whole, &[], (None, None));
+    let running = archive(
+        dir.path(),
+        "running",
+        &[host_spec("a", 0.0, whole, &[], (None, None)), b()],
+    );
+    let down = archive(
+        dir.path(),
+        "down",
+        &[
+            host_spec("a", 0.0, whole, &[r], (None, Some((r - S, r + 60 * S)))),
+            b(),
+        ],
+    );
+    let leaves = archive(
+        dir.path(),
+        "leaves",
+        &[
+            host_spec("a", 0.0, (at(10, 0, 0), r - S), &[], (None, None)),
+            b(),
+        ],
+    );
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    for query in [
+        "rate(sum(max_over_time(cpu_cycles[30s:5s]))[1m:5s])",
+        "rate(sum(rate(cpu_cycles[1m]))[1m:5s])",
+    ] {
+        let (_, most) = peak(&by_labels(&running, query, window, Path_::Batched));
+        for (name, reader) in [("down", &down), ("leaves", &leaves)] {
+            let full = assert_shorter_queries_agree(
+                reader,
+                query,
+                ((r - 10 * S, r + 70 * S), 1),
+                ((r - 60 * S, r + 60 * S), 30),
+            );
+            let (t, v) = peak(&full);
+            assert!(
+                v <= most * (1.0 + 1e-9),
+                "{name}: {query}: {v} at +{}s, above {most}",
+                (ns(t) - at(10, 0, 0)) / S
+            );
+        }
+    }
+}
+
+/// A restart of host a at 10:05:00 after which `cpu="0"` is back at
+/// 10:05:03 and `cpu="1"` only at 10:07:10. Each series' first row in the
+/// new epoch is read within the epoch whatever the query's end, so
+/// `cpu="1"`'s series of `rate(max_over_time(cpu_cycles[30s:5s])[1m:5s])`
+/// and of `irate(max_over_time(rate(cpu_cycles[1m])[30s:5s])[1m:5s])` is
+/// split at its own first row in instants and short ranges too, and they
+/// give the 10:02 to 10:09 range's points.
+#[test]
+fn a_late_series_first_row_does_not_depend_on_the_query_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let reader = archive(
+        dir.path(),
+        "late",
+        &[
+            cpu_host_spec("a", 0.0, (0, S), Some((r, 3 * S, 130 * S))),
+            cpu_host_spec("b", 1.0, (0, S), None),
+        ],
+    );
+    for query in [
+        "rate(max_over_time(cpu_cycles[30s:5s])[1m:5s])",
+        "irate(max_over_time(rate(cpu_cycles[1m])[30s:5s])[1m:5s])",
+    ] {
+        assert_shorter_queries_agree(
+            &reader,
+            query,
+            ((r - 5 * S, r + 60 * S), 1),
+            ((r - 60 * S, r + 60 * S), 30),
+        );
+    }
+}
+
 /// A restart after which one series' first row (`cpu="1"`, 8 s on) is
 /// after the other's: a query whose first inner point is at the restart
 /// still splits `cpu="1"` at its own first row. Under
