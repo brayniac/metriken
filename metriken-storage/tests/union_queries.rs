@@ -5457,7 +5457,8 @@ fn timestamp_over_a_group_is_the_sample_time() {
 }
 
 /// Host a restarting at 10:05:00 after 3, 6, 12 or 60 s with no rows, or
-/// leaving then, beside host b. The inner expression is evaluated past
+/// leaving then, beside host b; and a with rows every 7 s, restarting after
+/// 12 or 60 s or leaving. The inner expression is evaluated past
 /// its last point (a step, or the counter's interval when longer), so an
 /// instant's last inner point is what it is in a longer query: instants
 /// and short ranges of `rate` of a subquery of `rate`, `irate` or
@@ -5481,6 +5482,22 @@ fn instants_equal_the_range_just_before_a_restart_or_a_leave() {
     readers.push((
         "leaves".to_string(),
         archive(dir.path(), "leaves", &[a, b()]),
+    ));
+    // Rows every 7 s, longer than the step: the inner expression is
+    // evaluated the counter's interval past its last point.
+    for down in [12, 60] {
+        let mut a = host_spec("a", 0.0, whole, &[r], (None, Some((r - S, r + down * S))));
+        a.rows.retain(|t| (t - whole.0).is_multiple_of(7 * S));
+        readers.push((
+            format!("rows every 7 s, down {down} s"),
+            archive(dir.path(), &format!("seven{down}"), &[a, b()]),
+        ));
+    }
+    let mut a = host_spec("a", 0.0, (at(10, 0, 0), r - S), &[], (None, None));
+    a.rows.retain(|t| (t - whole.0).is_multiple_of(7 * S));
+    readers.push((
+        "rows every 7 s, leaves".to_string(),
+        archive(dir.path(), "sevenleaves", &[a, b()]),
     ));
     for (name, reader) in &readers {
         for query in [

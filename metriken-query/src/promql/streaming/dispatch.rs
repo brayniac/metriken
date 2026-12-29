@@ -188,7 +188,6 @@ fn make_ctx<'a>(
             true => (crate::time::nanos(end), crate::time::nanos(end)),
             false => (raw_start_ns, crate::time::nanos(end)),
         },
-        intervals: None,
         hold_from: None,
     }
 }
@@ -317,7 +316,7 @@ fn raw_read_back(ctx: &Ctx<'_>, window_ns: u64) -> u64 {
 /// close before its left edge starts at the first sample after it
 /// (`range_start`).
 fn rate_reach(ctx: &Ctx<'_>, name: &str) -> u64 {
-    crate::batch_rate::interval_reach(ctx.intervals().counter_interval(name))
+    crate::batch_rate::interval_reach(ctx.source.counter_interval(name))
 }
 
 /// The first sample after `after_ns` of each series of counter `name` in
@@ -550,9 +549,10 @@ struct Ctx<'a> {
     /// there are none, and in the context a member is read in.
     groups: Option<&'a SourceGroups>,
     /// The sources as parts, for [`epoch_starts`]: `groups`, or, where the
-    /// sources form no process group, each recording (an archive's) or file
-    /// (a `ParquetBuilder`'s) a part of its own. `None` for one source (one
-    /// recording or file, a `SegmentedParquetReader`, a `MemoryStore`, a
+    /// sources form no process group, each recording (an archive's) or label
+    /// set (the files a `ParquetBuilder` is given with it) a part of its own.
+    /// `None` for one source (one recording, the files of a `ParquetBuilder`
+    /// given one label set, a `SegmentedParquetReader`, a `MemoryStore`, a
     /// `UnionMetricsSource`), and in the context a member is read in.
     recordings: Option<&'a SourceGroups>,
     start_ns: u64,
@@ -582,12 +582,6 @@ struct Ctx<'a> {
     /// ([`build_counter_values`]): inside a subquery, for a function of the
     /// subquery to take as samples. Elsewhere it is refused.
     counter_values: CounterValues,
-    /// The source whose counter intervals set how far a `rate` reaches for a
-    /// row outside its window, for a series that carries no interval of its
-    /// own ([`Ctx::intervals`]): where the main evaluation reads every source
-    /// as one (no process groups), its source, when [`epoch_starts`] reads
-    /// one part of it alone. `None`: `source`.
-    intervals: Option<&'a dyn DataSource>,
     /// The source whose counter intervals set how long a bare counter's row
     /// is held ([`build_counter_values`]): the main evaluation's source,
     /// which reads a bare counter as one whatever the process groups, when
@@ -633,15 +627,8 @@ impl<'a> Ctx<'a> {
             instant: self.instant,
             counter_values: self.counter_values,
             query_bounds_ns: self.query_bounds_ns,
-            intervals: self.intervals,
             hold_from: self.hold_from,
         }
-    }
-
-    /// The source whose counter intervals set a `rate`'s reach
-    /// ([`Ctx::intervals`]).
-    fn intervals(&self) -> &'a dyn DataSource {
-        self.intervals.unwrap_or(self.source)
     }
 
     /// Where each series' first sample after the end is read.
@@ -748,7 +735,7 @@ fn scan_rates(
                 if !holds(source.as_ref()) {
                     continue;
                 }
-                let from = data_start(ctx.intervals.unwrap_or(source.as_ref()));
+                let from = data_start(source.as_ref());
                 let mut scan = source.counter_scan(name, filter, from, request.end_ns)?;
                 next.extend(next_for_scan(
                     &scan,
@@ -758,10 +745,7 @@ fn scan_rates(
                     (0, u64::MAX),
                     request.end_ns,
                 ));
-                let interval = ctx
-                    .intervals
-                    .unwrap_or(source.as_ref())
-                    .counter_interval(name);
+                let interval = source.counter_interval(name);
                 for s in &mut scan.series {
                     s.interval.get_or_insert(interval);
                     unit.push(units.len());
@@ -2381,8 +2365,13 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 /// inner point past the grid's end is looked for over that span past it
 /// ([`lookahead`]), so a shorter gap spanning the query's end is not the
 /// end of the data: `rate` and `increase` interpolate across it to that
-/// point, as in a longer query, and a point's value does not depend on
-/// where the query ends.
+/// point, as in a longer query. Each evaluation of the inner expression
+/// runs a step past its last point, or the longest interval of a counter it
+/// names when that is longer, and drops the points there
+/// ([`InnerOver::beyond`]), so its last point is what it is in a longer
+/// one. So a point's value does not depend on where the query ends, apart
+/// from where the inner expression's own value does (a selector `rate`
+/// whose instant differs from a range).
 ///
 /// - A `*_over_time` aggregates the inner points in `(t − range, t]`.
 /// - `rate` and `increase` take the inner points as a counter's samples and
@@ -2394,8 +2383,8 @@ const MAX_SUBQUERY_POINTS: u64 = 100_000;
 ///   last inner point of data that ends, a point holds the value at that
 ///   inner point. So an instant query at a counter's newest sample has a
 ///   value when an inner point is within a step before it, and a point's
-///   value does not depend on where the query starts or ends. At the
-///   multiples of `step`, over a counter with a sample at each, when
+///   value does not depend on where the query starts or ends (as above).
+///   At the multiples of `step`, over a counter with a sample at each, when
 ///   `range` is a multiple of `step`, they equal the selector's
 ///   `rate(c[range])`. Where the rows of a source feeding the series start
 ///   or stop ([`epoch_starts`], [`series_epochs`]), the inner points on
@@ -2529,8 +2518,6 @@ where
     // `(t − range, t]`: a window of `range` less a nanosecond, both ends
     // included.
     let open_range = range_ns.saturating_sub(1);
-    // Where each source's rows start and stop, for the functions that read
-    // a restart as the selector does: no increase across it.
     // The first inner point of any series, and the last (its first past
     // the grid's end, where there is one): an edge outside them splits
     // nothing.
@@ -2543,6 +2530,8 @@ where
         .zip(&next)
         .filter_map(|((_, ts, ..), n)| n.map(|n| n.0).or(ts.last().copied()))
         .max();
+    // Where each source's rows start and stop, for the functions that read
+    // a restart as the selector does: no increase across it.
     let epochs = match (agg, call.func.name, first_point.zip(last_point)) {
         (None, "rate" | "increase" | "irate", Some(reach)) => epoch_starts(
             ctx,
@@ -2848,7 +2837,6 @@ impl InnerOver<'_> {
             instant: false,
             counter_values,
             query_bounds_ns: ctx.query_bounds_ns,
-            intervals: ctx.intervals,
             hold_from: ctx.hold_from,
         };
         let built = build(&inner, self.expr)?;
@@ -3103,7 +3091,9 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// counters: after a restart, and where a source's first epoch begins
 /// inside the query (a source that joins). Each series of the counters the
 /// epoch holds starts at its own first row, read forward within the epoch
-/// in widening spans, wherever the query ends. An epoch with a row at or
+/// in widening spans up to the last inner point: a series with no row by
+/// then has no start edge, which past the last inner point splits nothing,
+/// so the read does not grow with the epoch. An epoch with a row at or
 /// before `from` is left out: its first row precedes every inner point.
 /// Whether it has one is read from the epoch's start in widening spans, so
 /// an epoch that started long before the query is not read to its end.
@@ -3121,13 +3111,16 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// A source feeds an inner series at an edge when the series' points
 /// within `gap_ns` either side of the edge's first inner point change, or
 /// the series is gone, with the source's process group (every source of
-/// the producer process, copies included) left out. A start splits each
-/// series it feeds there. A stop splits a series it feeds at the series'
-/// first inner point at or after the edge's where the two evaluations
-/// agree, the first that no longer reads the stopped epoch, and none that
-/// they do not agree on anywhere up to the window's end: there no other
-/// source's values go on into the series. So a series of `c` is
-/// fed by its own source, one of `sum(c)` or of `sum(c{k="a"}) +
+/// the producer process, copies included) left out. Two values are one
+/// within 1024 units in the last place ([`same_value`]), so a sum added in
+/// another order is no change. The parts read alone hold a bare counter's
+/// rows as long as the query does, the whole source's longest interval
+/// ([`Ctx::hold_from`]). A start splits each series it feeds there. A stop
+/// splits a series it feeds at the series' first inner point at or after
+/// the edge's where the two evaluations agree, the first that no longer
+/// reads the stopped epoch, and none that they do not agree on anywhere up
+/// to the window's end: there no other source's values go on into the
+/// series. So a series of `c` is fed by its own source, one of `sum(c)` or of `sum(c{k="a"}) +
 /// sum(c{k="b"})` by every source it sums, one of `c and on() d` by the
 /// source of its `c`, one of `x or y` by the sources of the side it is
 /// taken from, and one of `label_replace(c, ...)` by its source whatever
@@ -3144,15 +3137,17 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// argument ([`one_process_shape`]) gives each series from one process's
 /// rows, so a stop splits none of them (the series ends, or its own
 /// expression holds the last values) and is left out too. So is a stop at
-/// or after every source's last row, when every series the inner
-/// expression gives comes from rows ([`reads_only_rows`]): an inner point
-/// after it reads only rows held from before it, and the stopped source's
-/// are held as long as any (the inner expression reads every source back
-/// as far), so no point of a series agrees without the source. So the end
-/// of every source's rows together (a query over a whole recording) costs
-/// no evaluation. An inner expression that reads one source's rows back
-/// further than another's could split after such a stop, and is not split
-/// there.
+/// or after every source's last row when the inner expression adds the
+/// values its selectors hold ([`adds_held_values`]) and every selector
+/// reads each source back equally far ([`selector_reaches`]): an inner
+/// point after it reads only rows held from before it, the stopped
+/// source's as long as any, so no point of a series agrees without the
+/// source unless the source's values add nothing there (a counter held at
+/// 0), where the series is not split. So the end of every source's rows
+/// together (a query over a whole recording) costs no evaluation for such
+/// an expression. Any other (one that reads a source back further than
+/// another, picks one source's value over another's as `max` does, or
+/// reads a rate) is evaluated there.
 ///
 /// The inner expression is evaluated again only around the edges: over
 /// `gap_ns` either side of each edge's first inner point (after a stop,
@@ -3540,14 +3535,8 @@ fn epoch_starts(
     // Each series' points over `span`, by labels.
     type Points = std::collections::HashMap<crate::labels::Labels, Vec<(u64, u64)>>;
     // A part read alone holds a bare counter's rows as the main evaluation
-    // does, which reads it from every source as one; and where the main
-    // evaluation reads every source as one (no process groups), it reaches
-    // for a row as that does.
+    // does, which reads it from every source as one.
     let held_as = Ctx {
-        intervals: match ctx.groups {
-            None => Some(ctx.intervals()),
-            Some(_) => ctx.intervals,
-        },
         hold_from: Some(ctx.hold_from.unwrap_or(ctx.source)),
         ..ctx.clone()
     };
@@ -3773,8 +3762,11 @@ fn counter_hold(sources: &[&dyn DataSource], names: &[String], step_ns: u64) -> 
 /// row in the epoch of the counter series that agree with `labels` on every
 /// label both carry, or of every one when none does (a label
 /// `label_replace` rewrote, or a series an aggregation or a binary
-/// operation takes from several); for each stop, just after the epoch's last
-/// row. An edge whose evaluation failed is taken as feeding every series.
+/// operation takes from several), none when those have no row by the last
+/// inner point; for each stop, the series' first inner point that no
+/// longer reads the epoch ([`Restart::fed`]), or just after the epoch's
+/// last row when the evaluation failed, which is then taken as feeding
+/// every series.
 fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u64> {
     let agrees = |held: &crate::labels::Labels| {
         labels
