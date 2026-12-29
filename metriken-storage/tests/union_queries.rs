@@ -2064,13 +2064,14 @@ fn rows_further_apart_than_the_range_are_no_stop() {
 }
 
 /// Hosts a and b both leaving at 10:05 (no row of either after it). A stop
-/// after which no source has a row is left out when every inner series
-/// comes from rows: `sum(max_over_time(cpu_cycles[30s:5s]))` holds the
-/// last rows' values for 30 s past the stop, and those inner points stay in
-/// the epoch's part, so `rate` of it at 10:05:20 still reads the increase
-/// before the stop. Where an inner series comes from no row (`or
-/// vector(1e12)` gives 1e12 after the stop, below the sum), the stop splits
-/// it, and `rate`, `increase` and `irate` of `(sum(cpu_cycles) or
+/// splits a series where another source's values go on into it:
+/// `sum(max_over_time(cpu_cycles[30s:5s]))` holds the last rows' values for
+/// 30 s past the stop and then has no point, so evaluated without either
+/// host it agrees with no inner point after the stop, the stops split
+/// nothing, and `rate` of it at 10:05:20 still reads the increase before
+/// the stop. Where an inner series goes on from no row (`or vector(1e12)`
+/// gives 1e12 after the stop, below the sum), the stop splits it, and
+/// `rate`, `increase` and `irate` of `(sum(cpu_cycles) or
 /// vector(1e12))[1m:5s]` stay within the sum's rate.
 #[test]
 fn a_stop_of_every_source_splits_only_a_series_of_no_row() {

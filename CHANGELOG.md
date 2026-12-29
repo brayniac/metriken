@@ -23,13 +23,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sum(c)` a reset of one series reads as a reset of the sum, as in
   Prometheus. Where a source's rows of the counter start or stop, `rate`,
   `increase` and `irate` read the inner points on either side apart, as
-  `rate(c[range])` reads each producer epoch. The rows start at each
-  epoch's first row: after a restart, and where a source joins. They stop
-  at an epoch's last row when no row of the source follows within the step
-  (or the counter's interval, if longer): before a restart with longer
-  downtime, and where a source leaves. So across such a restart a series
-  has three parts: up to the stop, the downtime, and from the new epoch's
-  first row. `increase` sums each part's increase within the window, so a
+  `rate(c[range])` reads each producer epoch. The sources are an archive's
+  recordings and the files of a `ParquetBuilder` of several; a
+  `ParquetReader` of one file, a `SegmentedParquetReader`, a `MemoryStore`
+  and a `UnionMetricsSource` are one source, and nothing in them is split.
+  The rows start at each epoch's first row: after a restart, and where a
+  source joins. They stop at an epoch's last row when no row of the source
+  follows within the step (or the counter's interval, if longer): before a
+  restart with longer downtime, and where a source leaves. A start splits
+  a series at its first inner point at or after the row. A stop splits a
+  series only where other sources' values go on into it, at the first
+  inner point that no longer reads the stopped epoch; a series of one
+  source alone ends there, or is held by its own expression. So across
+  such a restart a series of `sum(c)` has three parts: up to where the old
+  epoch's values drop out, the downtime, and from the new epoch's first
+  row. `increase` sums each part's increase within the window, so a
   restart, a source joining and a source leaving add no increase, and
   `rate(c[r:s])` stays `rate(c[r])` at the multiples of `s` when the
   restart is at one. Each part's increase runs from its first inner point
@@ -50,15 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subqueries and functions of one vector argument is evaluated again once
   around each edge over the edge's producer alone. Any other is evaluated
   again over every source and over every source but each producer with an
-  edge, so for an aggregation or a binary operator the work grows with the
-  number of producers starting or stopping in the query times the number
-  of sources, with no bound. The split removes the reset only where each
-  inner point reads the counter's current epoch (the counter, an aggregate
-  of it, or `rate` of it). An expression whose window reaches back past
-  the edge (`max_over_time(c[20s:5s])`) carries the old epoch's values past
-  the split and reads as a reset, and in an aggregate a series that starts
-  or stops while its source's other series run on reads as an increase or
-  a reset.
+  edge, both over one span around that producer's edges, so for an
+  aggregation or a binary operator the work grows with the number of
+  producers starting or stopping in the query times the number of sources,
+  with no bound. At a start the split removes the reset only where each
+  inner point after it reads the new epoch (the counter, an aggregate of
+  it, or `rate` of it): an expression whose window reaches back past the
+  start (`max_over_time(c[20s:5s])`) carries the old epoch's values past
+  the split, and their dropping out reads as a reset. A series that stops
+  or starts while its source's other series go on, and a gap in a source's
+  rows inside one epoch, are not split: an aggregate over them reads the
+  change as a reset or an increase, as Prometheus does for
+  `rate(sum(c)[r:s])`; `sum(rate(c[r]))` does not.
   `irate` is the rate between the last two points in `(t − range, t]`.
   `deriv` is the least-squares slope of the inner points in
   `(t − range, t]`, with no reset handling. The points carry no band and

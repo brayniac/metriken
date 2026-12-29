@@ -548,8 +548,10 @@ struct Ctx<'a> {
     /// there are none, and in the context a member is read in.
     groups: Option<&'a SourceGroups>,
     /// The sources as parts, for [`epoch_starts`]: `groups`, or, where the
-    /// sources form no process group, each recording a part of its own.
-    /// `None` for one source, and in the context a member is read in.
+    /// sources form no process group, each recording (an archive's) or file
+    /// (a `ParquetBuilder`'s) a part of its own. `None` for one source (one
+    /// recording or file, a `SegmentedParquetReader`, a `MemoryStore`, a
+    /// `UnionMetricsSource`), and in the context a member is read in.
     recordings: Option<&'a SourceGroups>,
     start_ns: u64,
     end_ns: u64,
@@ -3012,7 +3014,8 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// A source's rows start at each producer epoch's first row of the
 /// counters: after a restart, and where a source's first epoch begins
 /// inside the query (a source that joins). Each series of the counters the
-/// epoch holds starts at its own first row. An epoch with a row at or
+/// epoch holds starts at its own first row, read forward within the epoch
+/// in widening spans, wherever the query ends. An epoch with a row at or
 /// before `from` is left out: its first row precedes every inner point.
 /// Whether it has one is read from the epoch's start in widening spans, so
 /// an epoch that started long before the query is not read to its end.
@@ -3030,7 +3033,12 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// A source feeds an inner series at an edge when the series' points
 /// within `gap_ns` either side of the edge's first inner point change, or
 /// the series is gone, with the source's process group (every source of
-/// the producer process, copies included) left out. So a series of `c` is
+/// the producer process, copies included) left out. A start splits each
+/// series it feeds there. A stop splits a series it feeds at the series'
+/// first inner point at or after the edge's where the two evaluations
+/// agree, the first that no longer reads the stopped epoch, and none that
+/// they do not agree on anywhere up to the window's end: there no other
+/// source's values go on into the series. So a series of `c` is
 /// fed by its own source, one of `sum(c)` or of `sum(c{k="a"}) +
 /// sum(c{k="b"})` by every source it sums, one of `c and on() d` by the
 /// source of its `c`, one of `x or y` by the sources of the side it is
@@ -3043,30 +3051,29 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// first inner point and the last, the first past the grid's end included)
 /// splits nothing and is left out: a start where every series of the
 /// counters the source holds has a row by the first inner point (its other
-/// first rows are not read), and a stop after the last. So is a stop
-/// after which no source has a row, when every series the inner expression
-/// gives comes from rows ([`reads_only_rows`]): an inner point after it
-/// still reads the epoch's rows (`max_over_time(c[30s:5s])` holds them), so
-/// the epoch's part runs on to its end. So the start and end of every
-/// source's rows together (a query over a whole recording) cost no
-/// evaluation.
+/// first rows are not read), and a stop after the last. An inner
+/// expression of selectors, subqueries and functions of one vector
+/// argument ([`one_process_shape`]) gives each series from one process's
+/// rows, so a stop splits none of them (the series ends, or its own
+/// expression holds the last values) and is left out too.
 ///
 /// The inner expression is evaluated again only around the edges: over
-/// `gap_ns` either side of each edge's first inner point, windows that come
-/// within a lookback of each other read as one, each from the lookback
-/// before it (the members read without recording rows for the query's
-/// conflicts). An inner expression of selectors, subqueries and functions
-/// of one vector argument ([`one_process_shape`]) gives each series from one
-/// process's rows, so it is evaluated over each process group with an edge
-/// alone, once per window: a series is fed when that evaluation has points
-/// for it near the edge. Any other is evaluated over every source once per
-/// window of every group's edges merged, and once without each process
-/// group with an edge per window of its own. For an aggregation or a binary
-/// operator, the work is then about `G × (S − 1)` source-windows, `G` the
-/// process groups with an edge in the query and `S` the sources, each window
-/// `2 × gap_ns` and a lookback per edge; there is no bound on it. A `rate`,
-/// `irate` or `increase` of a subquery nested in the inner expression does
-/// the same within each of these evaluations.
+/// `gap_ns` either side of each edge's first inner point (after a stop,
+/// [`held_reach`] further, so the window reaches where the stopped epoch's
+/// values drop out), windows of one process group that come within a
+/// lookback of each other read as one, each from the lookback before it
+/// (the members read without recording rows for the query's conflicts). An
+/// inner expression of [`one_process_shape`] is evaluated over each process
+/// group with an edge alone, once per window: a series is fed when that
+/// evaluation has points for it near the edge. Any other is evaluated over
+/// every source and over every source but the group, both over each of the
+/// group's windows, so the two compare over one span. For an aggregation or
+/// a binary operator, the work is then about `G × (2S − 1)` source-windows,
+/// `G` the process groups with an edge in the query and `S` the sources,
+/// each window `2 × gap_ns` (and a stop's [`held_reach`] more) and a
+/// lookback per edge; there is no bound on it. A `rate`, `irate` or
+/// `increase` of a subquery nested in the inner expression does the same
+/// within each of these evaluations.
 fn epoch_starts(
     ctx: &Ctx<'_>,
     over: &InnerOver<'_>,
