@@ -2947,9 +2947,11 @@ enum Edge {
 struct Restart {
     edge: Edge,
     /// The labels of the inner series the source feeds around the edge's
-    /// first inner point (see [`epoch_starts`]). `None` when an evaluation
-    /// failed: the source then feeds every series.
-    fed: Option<std::collections::HashSet<crate::labels::Labels>>,
+    /// first inner point (see [`epoch_starts`]), each with, for a stop, the
+    /// series' first inner point that no longer reads the epoch. `None` when
+    /// an evaluation failed: the source then feeds every series, a stop from
+    /// just after its last row.
+    fed: Option<std::collections::HashMap<crate::labels::Labels, u64>>,
 }
 
 /// One producer epoch of one process, as [`epoch_starts`] reads it: the
@@ -2959,42 +2961,6 @@ struct EpochRows<'s> {
     sources: Vec<(&'s dyn DataSource, u64, u64)>,
     lo: u64,
     hi: u64,
-}
-
-/// Whether every series `expr` gives comes from rows a selector reads: no
-/// `absent`, `vector`, `scalar` or `time`, and no date function without an
-/// argument (which reads the time).
-fn reads_only_rows(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call(call) => {
-            let name = call.func.name;
-            let dated = matches!(
-                name,
-                "minute"
-                    | "hour"
-                    | "day_of_month"
-                    | "day_of_week"
-                    | "day_of_year"
-                    | "days_in_month"
-                    | "month"
-                    | "year"
-            );
-            !(name.starts_with("absent")
-                || matches!(name, "vector" | "scalar" | "time" | "pi")
-                || (dated && call.args.args.is_empty()))
-                && call.args.args.iter().all(|a| reads_only_rows(a))
-        }
-        Expr::Aggregate(a) => reads_only_rows(&a.expr),
-        Expr::Unary(u) => reads_only_rows(&u.expr),
-        Expr::Binary(b) => reads_only_rows(&b.lhs) && reads_only_rows(&b.rhs),
-        Expr::Paren(p) => reads_only_rows(&p.expr),
-        Expr::Subquery(sq) => reads_only_rows(&sq.expr),
-        Expr::VectorSelector(_)
-        | Expr::MatrixSelector(_)
-        | Expr::NumberLiteral(_)
-        | Expr::StringLiteral(_) => true,
-        Expr::Extension(_) => false,
-    }
 }
 
 /// Whether the inner expression `expr` gives each series from the rows of
@@ -3115,34 +3081,40 @@ fn epoch_starts(
     let names = metric_names(over.expr);
     let filter = crate::labels::Labels::default();
     let step_ns = over.step_ns;
-    // Each series' rows of `names` in `source` within `[lo, hi]`.
-    let rows =
-        |source: &dyn DataSource, lo: u64, hi: u64| -> Vec<(crate::labels::Labels, Vec<u64>)> {
-            if lo > hi {
-                return Vec::new();
-            }
-            names
-                .iter()
-                .filter_map(|name| source.counters(name, &filter, lo, hi))
-                .flat_map(|c| c.series)
-                .map(|c| {
-                    let ts: Vec<u64> = c
-                        .timestamps
-                        .into_iter()
-                        .filter(|t| (lo..=hi).contains(t))
-                        .collect();
-                    (c.labels, ts)
-                })
-                .filter(|(_, ts)| !ts.is_empty())
-                .collect()
-        };
+    // Each series' rows of `names` in `source` within `[lo, hi]`, with
+    // its counter's name.
+    type Rows<'n> = Vec<(&'n str, crate::labels::Labels, Vec<u64>)>;
+    let rows = |source: &dyn DataSource, lo: u64, hi: u64| -> Rows<'_> {
+        if lo > hi {
+            return Vec::new();
+        }
+        names
+            .iter()
+            .filter_map(|name| Some((name.as_str(), source.counters(name, &filter, lo, hi)?)))
+            .flat_map(|(name, c)| c.series.into_iter().map(move |c| (name, c)))
+            .map(|(name, c)| {
+                let ts: Vec<u64> = c
+                    .timestamps
+                    .into_iter()
+                    .filter(|t| (lo..=hi).contains(t))
+                    .collect();
+                (name, c.labels, ts)
+            })
+            .filter(|(.., ts)| !ts.is_empty())
+            .collect()
+    };
+    let strip = |l: &std::collections::BTreeMap<String, String>| {
+        let mut l = l.clone();
+        l.remove("__name__");
+        l
+    };
     // The earliest and latest row of `epoch` in `[lo, hi]`.
     let bounds = |epoch: &EpochRows<'_>, lo: u64, hi: u64| -> Option<(u64, u64)> {
         epoch
             .sources
             .iter()
             .flat_map(|&(source, a, b)| rows(source, lo.max(a), hi.min(b)))
-            .flat_map(|(_, ts)| [ts[0], ts[ts.len() - 1]])
+            .flat_map(|(.., ts)| [ts[0], ts[ts.len() - 1]])
             .fold(None, |acc: Option<(u64, u64)>, t| {
                 Some(acc.map_or((t, t), |(a, b)| (a.min(t), b.max(t))))
             })
@@ -3184,17 +3156,61 @@ fn epoch_starts(
         }
         None
     };
+    // Each series' first row of `epoch` at or after `lo`, read forward in
+    // widening spans (as [`first_forward`]) until every series of the
+    // counters the epoch's sources hold has one, or the epoch's rows end.
+    let firsts_forward = |epoch: &EpochRows<'_>, lo: u64| -> Vec<(crate::labels::Labels, u64)> {
+        type Key<'n> = (&'n str, std::collections::BTreeMap<String, String>);
+        let wanted: std::collections::HashSet<Key<'_>> = epoch
+            .sources
+            .iter()
+            .flat_map(|&(source, ..)| {
+                names.iter().flat_map(move |n| {
+                    source
+                        .counter_labels(n)
+                        .into_iter()
+                        .map(move |l| (n.as_str(), strip(&l)))
+                })
+            })
+            .collect();
+        let mut seen: std::collections::HashSet<Key<'_>> = Default::default();
+        let mut firsts: std::collections::HashMap<crate::labels::Labels, u64> = Default::default();
+        let mut span = step_ns.max(1_000_000_000);
+        let mut a = lo;
+        while a <= epoch.hi {
+            let b = a.saturating_add(span).min(epoch.hi);
+            for &(source, sa, sb) in &epoch.sources {
+                for (name, labels, ts) in rows(source, a.max(sa), b.min(sb)) {
+                    seen.insert((name, strip(&labels.inner)));
+                    let first = firsts.entry(labels).or_insert(ts[0]);
+                    *first = (*first).min(ts[0]);
+                }
+            }
+            if b == epoch.hi || wanted.is_subset(&seen) {
+                break;
+            }
+            a = b + 1;
+            span = span.saturating_mul(4);
+        }
+        firsts.into_iter().collect()
+    };
     // `[lo, hi]` within `source`'s rows; `None` where it holds none there.
     let clip = |source: &dyn DataSource, lo: u64, hi: u64| -> Option<(u64, u64)> {
         let (first, last) = source.time_range()?;
         let (lo, hi) = (lo.max(first), hi.min(last));
         (lo <= hi).then_some((lo, hi))
     };
-    // Each edge: its process group's index among the parts, the edge, and
-    // its first inner point.
-    let mut found: Vec<(usize, Edge, u64)> = Vec::new();
-    // Each part's latest row of the counters.
-    let mut latests: Vec<u64> = Vec::new();
+    // Whether each series comes from one process's rows alone.
+    let group_only = one_process_shape(over.expr);
+    // How long after a source's last row an inner point may still read it.
+    let held_for = held_reach(
+        over.expr,
+        step_ns,
+        counter_hold(&[ctx.source], &names, step_ns),
+    );
+    // Each edge: its process group's index among the parts, the edge, its
+    // first inner point, and the window its evaluations cover.
+    let mut found: Vec<(usize, Edge, u64, (u64, u64))> = Vec::new();
     for (index, part) in groups.parts.iter().enumerate() {
         let holds = |source: &dyn DataSource| {
             let held = source.counter_names();
@@ -3257,21 +3273,14 @@ fn epoch_starts(
                 counter_hold(&sources, &names, step_ns)
             }
         };
-        // The part's latest row of the counters, `u64::MAX` when it has one
-        // past `to`.
-        let mut latest = 0;
         for (k, epoch) in epochs.iter().enumerate() {
-            if epoch.hi < from {
-                continue;
-            }
-            if epoch.lo > to {
-                latest = u64::MAX;
+            if epoch.hi < from || epoch.lo > to {
                 continue;
             }
             // Its first rows, unless it has one at or before `from`, or each
             // series has one by every series' first inner point. Each
-            // series' first row is read up to a hold past `to`, so a series
-            // whose first row is past `to` is not split at another's.
+            // series' first row is read forward within the epoch, wherever
+            // it is, so it does not depend on the query's end.
             let before =
                 epoch.lo <= from && first_forward(epoch, epoch.lo, from.min(epoch.hi)).is_some();
             let read_from = epoch.lo.max(from);
@@ -3286,16 +3295,11 @@ fn epoch_starts(
                 if first > first_point {
                     return false;
                 }
-                let strip = |l: &std::collections::BTreeMap<String, String>| {
-                    let mut l = l.clone();
-                    l.remove("__name__");
-                    l
-                };
                 let seen: std::collections::HashSet<_> = epoch
                     .sources
                     .iter()
                     .flat_map(|&(source, a, b)| rows(source, read_from.max(a), b.min(first_point)))
-                    .map(|(labels, _)| strip(&labels.inner))
+                    .map(|(_, labels, _)| strip(&labels.inner))
                     .collect();
                 epoch.sources.iter().all(|&(source, ..)| {
                     names
@@ -3307,18 +3311,9 @@ fn epoch_starts(
             if let Some(first) = first {
                 let at = first.div_ceil(step_ns).saturating_mul(step_ns);
                 if !by_first_point(first) {
-                    let mut firsts: Vec<(crate::labels::Labels, u64)> = Vec::new();
-                    for &(source, a, b) in &epoch.sources {
-                        for (labels, ts) in
-                            rows(source, read_from.max(a), b.min(to.saturating_add(hold)))
-                        {
-                            match firsts.iter_mut().find(|(l, _)| *l == labels) {
-                                Some(entry) => entry.1 = entry.1.min(ts[0]),
-                                None => firsts.push((labels, ts[0])),
-                            }
-                        }
-                    }
-                    found.push((index, Edge::Start(firsts), at));
+                    let firsts = firsts_forward(epoch, read_from);
+                    let window = (at.saturating_sub(gap_ns), at.saturating_add(gap_ns));
+                    found.push((index, Edge::Start(firsts), at, window));
                 }
             }
             // Its last row, when no row of the source follows within the
@@ -3326,13 +3321,11 @@ fn epoch_starts(
             let last = last_back(epoch, read_from, epoch.hi.min(to));
             let after = last.unwrap_or(to).saturating_add(1);
             if after <= epoch.hi && first_forward(epoch, after, epoch.hi).is_some() {
-                latest = u64::MAX;
                 continue;
             }
             let Some(last) = last else {
                 continue;
             };
-            latest = latest.max(last);
             let until = last.saturating_add(hold);
             if epochs[k + 1..]
                 .iter()
@@ -3340,23 +3333,23 @@ fn epoch_starts(
             {
                 continue;
             }
+            // A series of one source alone ends, or is held by its own
+            // expression, where its source stops: nothing else reads on into
+            // it, so there is nothing to split.
             let at = (last / step_ns).saturating_add(1).saturating_mul(step_ns);
-            if last_point >= at {
-                found.push((index, Edge::Stop(last), at));
+            if last_point >= at && !group_only {
+                let window = (
+                    at.saturating_sub(gap_ns),
+                    at.saturating_add(gap_ns).saturating_add(held_for),
+                );
+                found.push((index, Edge::Stop(last), at, window));
             }
         }
-        latests.push(latest);
-    }
-    // A stop after which no source has a row splits nothing a later row
-    // reads, unless the inner expression gives series of no row.
-    let latest = latests.into_iter().max().unwrap_or(0);
-    if reads_only_rows(over.expr) {
-        found.retain(|(_, edge, _)| !matches!(edge, Edge::Stop(last) if *last >= latest));
     }
     if found.is_empty() {
         return Vec::new();
     }
-    let merge = |ats: Vec<u64>| merge_windows(ats, gap_ns, over.lookback);
+    let merge = |spans: Vec<(u64, u64)>| merge_windows(spans, over.lookback);
     // Each group's windows.
     let mut indices: Vec<usize> = found.iter().map(|(i, ..)| *i).collect();
     indices.sort_unstable();
@@ -3364,12 +3357,12 @@ fn epoch_starts(
     let windows: Vec<(usize, Vec<(u64, u64)>)> = indices
         .iter()
         .map(|&i| {
-            let ats = found
+            let spans = found
                 .iter()
                 .filter(|(j, ..)| *j == i)
-                .map(|(.., at)| *at)
+                .map(|(.., window)| *window)
                 .collect();
-            (i, merge(ats))
+            (i, merge(spans))
         })
         .collect();
     // The parts `keep` keeps, their members read without recording their
@@ -3440,10 +3433,10 @@ fn epoch_starts(
     };
     type Evaluated = std::collections::HashMap<(usize, (u64, u64)), Option<Points>>;
     let mut out = Vec::with_capacity(found.len());
-    if one_process_shape(over.expr) {
+    if group_only {
         // Each group's own series, over each of its windows.
         let mut alone: Evaluated = Default::default();
-        for (index, edge, at) in found {
+        for (index, edge, at, _) in found {
             let window = window_at(list_of(index), at);
             let only = alone
                 .entry((index, window))
@@ -3451,37 +3444,52 @@ fn epoch_starts(
             let fed = only.as_ref().map(|only| {
                 only.iter()
                     .filter(|(_, pts)| !around(pts, at).is_empty())
-                    .map(|(labels, _)| labels.clone())
+                    .map(|(labels, _)| (labels.clone(), at))
                     .collect()
             });
             out.push(Restart { edge, fed });
         }
         return out;
     }
-    // Every source over each window of every group's edges merged, and
-    // every source but each group over each of that group's windows.
-    let shared = merge(found.iter().map(|(.., at)| *at).collect());
+    // Every source, and every source but the group, over each of the
+    // group's windows: two evaluations over one span, so a series the group
+    // does not feed compares equal.
     let everything = read(&|_| true);
     let mut all: std::collections::HashMap<(u64, u64), Option<Points>> = Default::default();
     let mut rest: Evaluated = Default::default();
-    for (index, edge, at) in found {
-        let span = window_at(&shared, at);
-        let all = all.entry(span).or_insert_with(|| points(&everything, span));
+    for (index, edge, at, _) in found {
         let window = window_at(list_of(index), at);
+        let all = all
+            .entry(window)
+            .or_insert_with(|| points(&everything, window));
         let rest = rest
             .entry((index, window))
             .or_insert_with(|| points(&read(&|k| k != index), window));
+        let stop = matches!(edge, Edge::Stop(_));
         let fed = match (all.as_ref(), rest.as_ref()) {
             (Some(all), Some(rest)) => Some(
                 all.iter()
-                    .filter(|(labels, pts)| {
+                    .filter_map(|(labels, pts)| {
                         let near = &pts[around(pts, at)];
-                        !near.is_empty()
-                            && rest
-                                .get(*labels)
-                                .is_none_or(|other| other[around(other, at)] != *near)
+                        let other = rest.get(labels).map(Vec::as_slice);
+                        let changed =
+                            !near.is_empty() && other.is_none_or(|o| o[around(o, at)] != *near);
+                        if !changed {
+                            return None;
+                        }
+                        if !stop {
+                            return Some((labels.clone(), at));
+                        }
+                        // A stop: the series' first inner point at or after
+                        // the edge's that no longer reads the epoch, where
+                        // the two evaluations agree. With none, the epoch's
+                        // part runs on to the series' end.
+                        let other = other?;
+                        pts[pts.partition_point(|(t, _)| *t < at)..]
+                            .iter()
+                            .find(|p| other.binary_search(p).is_ok())
+                            .map(|(t, _)| (labels.clone(), *t))
                     })
-                    .map(|(labels, _)| labels.clone())
                     .collect(),
             ),
             _ => None,
@@ -3491,13 +3499,12 @@ fn epoch_starts(
     out
 }
 
-/// Windows `gap_ns` either side of each of `ats`, in order, those within
-/// `lookback` of each other merged into one.
-fn merge_windows(mut ats: Vec<u64>, gap_ns: u64, lookback: u64) -> Vec<(u64, u64)> {
-    ats.sort_unstable();
+/// `windows` in order, those within `lookback` of each other merged into
+/// one.
+fn merge_windows(mut windows: Vec<(u64, u64)>, lookback: u64) -> Vec<(u64, u64)> {
+    windows.sort_unstable();
     let mut list: Vec<(u64, u64)> = Vec::new();
-    for at in ats {
-        let window = (at.saturating_sub(gap_ns), at.saturating_add(gap_ns));
+    for window in windows {
         match list.last_mut() {
             Some(last) if window.0 <= last.1.saturating_add(lookback) => {
                 last.1 = last.1.max(window.1)
@@ -3506,6 +3513,39 @@ fn merge_windows(mut ats: Vec<u64>, gap_ns: u64, lookback: u64) -> Vec<(u64, u64
         }
     }
     list
+}
+
+/// How long after a row an inner point of `expr`, on a grid of `step_ns`,
+/// may still read it: the ranges of the matrix selectors and subqueries
+/// on the way to it (with a matrix selector's `offset`) and, at a bare
+/// selector, its staleness, `hold` or the subquery's step.
+fn held_reach(expr: &Expr, step_ns: u64, hold: u64) -> u64 {
+    match expr {
+        Expr::VectorSelector(_) => hold.max(step_ns),
+        Expr::MatrixSelector(m) => {
+            let offset = match &m.vs.offset {
+                Some(parser::Offset::Pos(d)) => d.as_nanos() as u64,
+                _ => 0,
+            };
+            (m.range.as_nanos() as u64).saturating_add(offset)
+        }
+        Expr::Subquery(sq) => {
+            let step = sq.step.map_or(step_ns, |s| s.as_nanos() as u64).max(1);
+            (sq.range.as_nanos() as u64).saturating_add(held_reach(&sq.expr, step, hold))
+        }
+        Expr::Call(call) => call
+            .args
+            .args
+            .iter()
+            .map(|a| held_reach(a, step_ns, hold))
+            .max()
+            .unwrap_or(0),
+        Expr::Aggregate(a) => held_reach(&a.expr, step_ns, hold),
+        Expr::Unary(u) => held_reach(&u.expr, step_ns, hold),
+        Expr::Binary(b) => held_reach(&b.lhs, step_ns, hold).max(held_reach(&b.rhs, step_ns, hold)),
+        Expr::Paren(p) => held_reach(&p.expr, step_ns, hold),
+        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => 0,
+    }
 }
 
 /// The window of `windows` ([`merge_windows`] of a list holding `at`) that
@@ -3541,7 +3581,7 @@ fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u6
     };
     let mut out: Vec<u64> = restarts
         .iter()
-        .filter(|r| r.fed.as_ref().is_none_or(|fed| fed.contains(labels)))
+        .filter(|r| r.fed.as_ref().is_none_or(|fed| fed.contains_key(labels)))
         .filter_map(|r| match &r.edge {
             Edge::Start(rows) => rows
                 .iter()
@@ -3549,7 +3589,10 @@ fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u6
                 .map(|(_, first)| *first)
                 .min()
                 .or_else(|| rows.iter().map(|(_, first)| *first).min()),
-            Edge::Stop(last) => Some(last.saturating_add(1)),
+            Edge::Stop(last) => Some(match &r.fed {
+                Some(fed) => fed[labels],
+                None => last.saturating_add(1),
+            }),
         })
         .collect();
     out.sort_unstable();
@@ -5803,7 +5846,13 @@ mod window_tests {
     /// it.
     #[test]
     fn windows_within_a_lookback_merge() {
-        let windows = merge_windows(vec![500, 100, 260, 1000], 60, 40);
+        let windows = merge_windows(
+            [500, 100, 260, 1000]
+                .into_iter()
+                .map(|at| (at - 60, at + 60))
+                .collect(),
+            40,
+        );
         assert_eq!(windows, vec![(40, 320), (440, 560), (940, 1060)]);
         assert_eq!(window_at(&windows, 100), (40, 320));
         assert_eq!(window_at(&windows, 260), (40, 320));
