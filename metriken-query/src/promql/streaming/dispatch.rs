@@ -188,6 +188,8 @@ fn make_ctx<'a>(
             true => (crate::time::nanos(end), crate::time::nanos(end)),
             false => (raw_start_ns, crate::time::nanos(end)),
         },
+        intervals: None,
+        hold_from: None,
     }
 }
 
@@ -315,7 +317,7 @@ fn raw_read_back(ctx: &Ctx<'_>, window_ns: u64) -> u64 {
 /// close before its left edge starts at the first sample after it
 /// (`range_start`).
 fn rate_reach(ctx: &Ctx<'_>, name: &str) -> u64 {
-    crate::batch_rate::interval_reach(ctx.source.counter_interval(name))
+    crate::batch_rate::interval_reach(ctx.intervals().counter_interval(name))
 }
 
 /// The first sample after `after_ns` of each series of counter `name` in
@@ -570,16 +572,27 @@ struct Ctx<'a> {
     /// An instant query ([`QueryOptions::instant`]): one result per series,
     /// which `sort` and `sort_desc` order.
     instant: bool,
-    /// Whether a bare selector of a counter reads its values
-    /// ([`build_counter_values`]): inside a subquery, for a function of the
-    /// subquery to take as samples. Elsewhere it is refused.
     /// The query's own start and end in nanoseconds, which `@ start()` and
     /// `@ end()` name ([`Shift::at_ns`]): the start as asked, not snapped to
     /// the step, and the end without [`crate::promql::RANGE_SLACK_NS`]; in
     /// an instant query, both the time asked for. A subquery's or an
     /// offset's context keeps them.
     query_bounds_ns: (u64, u64),
+    /// Whether a bare selector of a counter reads its values
+    /// ([`build_counter_values`]): inside a subquery, for a function of the
+    /// subquery to take as samples. Elsewhere it is refused.
     counter_values: CounterValues,
+    /// The source whose counter intervals set how far a `rate` reaches for a
+    /// row outside its window, for a series that carries no interval of its
+    /// own ([`Ctx::intervals`]): where the main evaluation reads every source
+    /// as one (no process groups), its source, when [`epoch_starts`] reads
+    /// one part of it alone. `None`: `source`.
+    intervals: Option<&'a dyn DataSource>,
+    /// The source whose counter intervals set how long a bare counter's row
+    /// is held ([`build_counter_values`]): the main evaluation's source,
+    /// which reads a bare counter as one whatever the process groups, when
+    /// [`epoch_starts`] reads one part of it alone. `None`: `source`.
+    hold_from: Option<&'a dyn DataSource>,
 }
 
 /// How a bare selector of a counter is read ([`Ctx::counter_values`]).
@@ -599,7 +612,10 @@ enum CounterValues {
 
 impl<'a> Ctx<'a> {
     /// This context over `source` alone, which forms no group.
-    fn over<'s>(&self, source: &'s dyn DataSource) -> Ctx<'s> {
+    fn over<'s>(&self, source: &'s dyn DataSource) -> Ctx<'s>
+    where
+        'a: 's,
+    {
         Ctx {
             source,
             next_source: None,
@@ -617,7 +633,15 @@ impl<'a> Ctx<'a> {
             instant: self.instant,
             counter_values: self.counter_values,
             query_bounds_ns: self.query_bounds_ns,
+            intervals: self.intervals,
+            hold_from: self.hold_from,
         }
+    }
+
+    /// The source whose counter intervals set a `rate`'s reach
+    /// ([`Ctx::intervals`]).
+    fn intervals(&self) -> &'a dyn DataSource {
+        self.intervals.unwrap_or(self.source)
     }
 
     /// Where each series' first sample after the end is read.
@@ -724,7 +748,7 @@ fn scan_rates(
                 if !holds(source.as_ref()) {
                     continue;
                 }
-                let from = data_start(source.as_ref());
+                let from = data_start(ctx.intervals.unwrap_or(source.as_ref()));
                 let mut scan = source.counter_scan(name, filter, from, request.end_ns)?;
                 next.extend(next_for_scan(
                     &scan,
@@ -734,7 +758,10 @@ fn scan_rates(
                     (0, u64::MAX),
                     request.end_ns,
                 ));
-                let interval = source.counter_interval(name);
+                let interval = ctx
+                    .intervals
+                    .unwrap_or(source.as_ref())
+                    .counter_interval(name);
                 for s in &mut scan.series {
                     s.interval.get_or_insert(interval);
                     unit.push(units.len());
@@ -2468,11 +2495,16 @@ where
     } else {
         CounterValues::Unheld
     };
+    let names = metric_names(&sq.expr);
+    let beyond = counter_hold(&[ctx.source], &names, step_ns)
+        .div_ceil(step_ns)
+        .saturating_mul(step_ns);
     let over = InnerOver {
         expr: &sq.expr,
         lookback,
         step_ns,
         counter_values,
+        beyond,
     };
     // The inner expression's points from `from` to `to`, read from the
     // lookback before `from`.
@@ -2767,6 +2799,11 @@ struct InnerOver<'e> {
     lookback: u64,
     step_ns: u64,
     counter_values: CounterValues,
+    /// How far past its last point the inner expression is evaluated, its
+    /// points there dropped: a step, or the longest interval of a counter
+    /// it names when that is longer, in whole steps. So an evaluation's
+    /// last point is what it is in a longer one.
+    beyond: u64,
 }
 
 /// What [`InnerOver::evaluate`] reads: the source, where each series' first
@@ -2793,13 +2830,14 @@ impl InnerOver<'_> {
         if from > to {
             return Ok(Vec::new());
         }
+        let beyond = to.saturating_add(self.beyond);
         let inner = Ctx {
             source,
             next_source: next,
             groups,
             recordings: groups.or(ctx.recordings),
             start_ns: from.saturating_sub(lookback),
-            end_ns: to,
+            end_ns: beyond,
             step_ns,
             rate_mode: RateMode::Grid,
             eval_timestamps: None,
@@ -2810,19 +2848,28 @@ impl InnerOver<'_> {
             instant: false,
             counter_values,
             query_bounds_ns: ctx.query_bounds_ns,
+            intervals: ctx.intervals,
+            hold_from: ctx.hold_from,
         };
         let built = build(&inner, self.expr)?;
         let points = match built {
             Built::Series { series, .. } => series
                 .into_iter()
-                .map(|ls| {
+                .filter_map(|ls| {
                     let (mut ts, mut vs, mut fs) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut past = false;
                     for p in ls.iter.filter(|p| !p.timing && p.t >= from) {
+                        if p.t > to {
+                            past = true;
+                            continue;
+                        }
                         ts.push(p.t);
                         vs.push(p.v);
                         fs.push(p.interpolated);
                     }
-                    (ls.labels, ts, vs, fs)
+                    // A series with points only past `to` is not one of
+                    // this evaluation's.
+                    (!past || !ts.is_empty()).then_some((ls.labels, ts, vs, fs))
                 })
                 .collect(),
             Built::Materialized { result, name } => materialized_to_series(result)
@@ -2965,39 +3012,44 @@ struct EpochRows<'s> {
     hi: u64,
 }
 
-/// Whether every series `expr` gives comes from rows a selector reads: no
-/// `absent`, `vector`, `scalar` or `time`, and no date function without an
-/// argument (which reads the time).
-fn reads_only_rows(expr: &Expr) -> bool {
+/// Whether `expr` adds the values its selectors hold, each of which every
+/// series it gives reads: selectors, a `sum_over_time`, `avg_over_time`,
+/// `max_over_time`, `min_over_time` or `last_over_time` of one series'
+/// values over a subquery, `sum`, `avg` and `count` with no parameter, and
+/// `+`, `-`, `*` and `/` between them or with a number. No such series
+/// picks one source's value over another's (as `max` or a comparison does)
+/// or reads a rate, which can be 0, so with a source left out a series'
+/// value is another unless that source's values add nothing (a counter
+/// held at 0) or match by chance ([`epoch_starts`]).
+fn adds_held_values(expr: &Expr) -> bool {
     match expr {
+        Expr::VectorSelector(_) | Expr::NumberLiteral(_) => true,
+        Expr::Paren(p) => adds_held_values(&p.expr),
+        Expr::Subquery(sq) => adds_held_values(&sq.expr),
         Expr::Call(call) => {
-            let name = call.func.name;
-            let dated = matches!(
-                name,
-                "minute"
-                    | "hour"
-                    | "day_of_month"
-                    | "day_of_week"
-                    | "day_of_year"
-                    | "days_in_month"
-                    | "month"
-                    | "year"
-            );
-            !(name.starts_with("absent")
-                || matches!(name, "vector" | "scalar" | "time" | "pi")
-                || (dated && call.args.args.is_empty()))
-                && call.args.args.iter().all(|a| reads_only_rows(a))
+            matches!(
+                call.func.name,
+                "sum_over_time"
+                    | "avg_over_time"
+                    | "max_over_time"
+                    | "min_over_time"
+                    | "last_over_time"
+            ) && matches!(call.args.args.as_slice(), [arg] if matches!(&**arg, Expr::Subquery(_)))
+                && call.args.args.iter().all(|a| adds_held_values(a))
         }
-        Expr::Aggregate(a) => reads_only_rows(&a.expr),
-        Expr::Unary(u) => reads_only_rows(&u.expr),
-        Expr::Binary(b) => reads_only_rows(&b.lhs) && reads_only_rows(&b.rhs),
-        Expr::Paren(p) => reads_only_rows(&p.expr),
-        Expr::Subquery(sq) => reads_only_rows(&sq.expr),
-        Expr::VectorSelector(_)
-        | Expr::MatrixSelector(_)
-        | Expr::NumberLiteral(_)
-        | Expr::StringLiteral(_) => true,
-        Expr::Extension(_) => false,
+        Expr::Aggregate(a) => {
+            matches!(a.op.to_string().as_str(), "sum" | "avg" | "count")
+                && a.param.is_none()
+                && adds_held_values(&a.expr)
+        }
+        Expr::Binary(b) => {
+            matches!(b.op.to_string().as_str(), "+" | "-" | "*" | "/")
+                && adds_held_values(&b.lhs)
+                && adds_held_values(&b.rhs)
+        }
+        Expr::MatrixSelector(_) | Expr::Unary(_) | Expr::StringLiteral(_) | Expr::Extension(_) => {
+            false
+        }
     }
 }
 
@@ -3208,44 +3260,57 @@ fn epoch_starts(
         }
         None
     };
-    // Each series' first row of `epoch` at or after `lo`, read forward in
+    // Each series' first row of `epoch` in `[lo, hi]`, read forward in
     // widening spans (as [`first_forward`]) until every series of the
-    // counters the epoch's sources hold has one, or the epoch's rows end.
-    let firsts_forward = |epoch: &EpochRows<'_>, lo: u64| -> Vec<(crate::labels::Labels, u64)> {
-        type Key<'n> = (&'n str, std::collections::BTreeMap<String, String>);
-        let wanted: std::collections::HashSet<Key<'_>> = epoch
-            .sources
-            .iter()
-            .flat_map(|&(source, ..)| {
-                names.iter().flat_map(move |n| {
-                    source
-                        .counter_labels(n)
-                        .into_iter()
-                        .map(move |l| (n.as_str(), strip(&l)))
+    // counters the epoch's sources hold has one, or `hi` or the epoch's
+    // rows end; each series of the counters with no row by then is listed
+    // at `u64::MAX`, which is no edge.
+    let firsts_forward =
+        |epoch: &EpochRows<'_>, lo: u64, hi: u64| -> Vec<(crate::labels::Labels, u64)> {
+            type Key<'n> = (&'n str, std::collections::BTreeMap<String, String>);
+            let wanted: std::collections::HashSet<Key<'_>> = epoch
+                .sources
+                .iter()
+                .flat_map(|&(source, ..)| {
+                    names.iter().flat_map(move |n| {
+                        source
+                            .counter_labels(n)
+                            .into_iter()
+                            .map(move |l| (n.as_str(), strip(&l)))
+                    })
                 })
-            })
-            .collect();
-        let mut seen: std::collections::HashSet<Key<'_>> = Default::default();
-        let mut firsts: std::collections::HashMap<crate::labels::Labels, u64> = Default::default();
-        let mut span = step_ns.max(1_000_000_000);
-        let mut a = lo;
-        while a <= epoch.hi {
-            let b = a.saturating_add(span).min(epoch.hi);
-            for &(source, sa, sb) in &epoch.sources {
-                for (name, labels, ts) in rows(source, a.max(sa), b.min(sb)) {
-                    seen.insert((name, strip(&labels.inner)));
-                    let first = firsts.entry(labels).or_insert(ts[0]);
-                    *first = (*first).min(ts[0]);
+                .collect();
+            let mut seen: std::collections::HashSet<Key<'_>> = Default::default();
+            let mut firsts: std::collections::HashMap<crate::labels::Labels, u64> =
+                Default::default();
+            let mut span = step_ns.max(1_000_000_000);
+            let hi = hi.min(epoch.hi);
+            let mut a = lo;
+            while a <= hi {
+                let b = a.saturating_add(span).min(hi);
+                for &(source, sa, sb) in &epoch.sources {
+                    for (name, labels, ts) in rows(source, a.max(sa), b.min(sb)) {
+                        seen.insert((name, strip(&labels.inner)));
+                        let first = firsts.entry(labels).or_insert(ts[0]);
+                        *first = (*first).min(ts[0]);
+                    }
                 }
+                if b == hi || wanted.is_subset(&seen) {
+                    break;
+                }
+                a = b + 1;
+                span = span.saturating_mul(4);
             }
-            if b == epoch.hi || wanted.is_subset(&seen) {
-                break;
-            }
-            a = b + 1;
-            span = span.saturating_mul(4);
-        }
-        firsts.into_iter().collect()
-    };
+            let unseen = wanted.difference(&seen).map(|(_, inner)| {
+                (
+                    crate::labels::Labels {
+                        inner: inner.clone(),
+                    },
+                    u64::MAX,
+                )
+            });
+            firsts.into_iter().chain(unseen).collect()
+        };
     // `[lo, hi]` within `source`'s rows; `None` where it holds none there.
     let clip = |source: &dyn DataSource, lo: u64, hi: u64| -> Option<(u64, u64)> {
         let (first, last) = source.time_range()?;
@@ -3255,11 +3320,8 @@ fn epoch_starts(
     // Whether each series comes from one process's rows alone.
     let group_only = one_process_shape(over.expr);
     // How long after a source's last row an inner point may still read it.
-    let held_for = held_reach(
-        over.expr,
-        step_ns,
-        counter_hold(&[ctx.source], &names, step_ns),
-    );
+    let hold_of_all = counter_hold(&[ctx.source], &names, step_ns);
+    let held_for = held_reach(over.expr, step_ns, hold_of_all);
     // Each edge: its process group's index among the parts, the edge, its
     // first inner point, and the window its evaluations cover.
     let mut found: Vec<(usize, Edge, u64, (u64, u64))> = Vec::new();
@@ -3371,7 +3433,7 @@ fn epoch_starts(
             if let Some(first) = first {
                 let at = first.div_ceil(step_ns).saturating_mul(step_ns);
                 if !by_first_point(first) {
-                    let firsts = firsts_forward(epoch, read_from);
+                    let firsts = firsts_forward(epoch, read_from, last_point);
                     let window = (at.saturating_sub(gap_ns), at.saturating_add(gap_ns));
                     found.push((index, Edge::Start(firsts), at, window));
                 }
@@ -3409,13 +3471,18 @@ fn epoch_starts(
         }
         latests.push(latest);
     }
-    // A stop at or after every source's last row splits nothing when every
-    // inner series comes from rows: each inner point after it reads rows
-    // held from before it, the stopped source's as long as any other's, so
-    // the evaluation without the source agrees at none of the series'
-    // points.
+    // A stop at or after every source's last row splits nothing when the
+    // inner expression adds the values its selectors hold
+    // ([`adds_held_values`]) and every selector reads each source back
+    // equally far ([`selector_reaches`]): each inner point after it reads
+    // rows held from before it, the stopped source's as long as any
+    // other's, so the evaluation without the source agrees at none of a
+    // series' points unless the source's values add nothing there.
     let latest = latests.into_iter().max().unwrap_or(0);
-    if reads_only_rows(over.expr) {
+    let mut reaches = Vec::new();
+    selector_reaches(over.expr, step_ns, (0, hold_of_all), &mut reaches);
+    let alike = reaches.windows(2).all(|w| w[0] == w[1]);
+    if adds_held_values(over.expr) && alike {
         found.retain(|(_, edge, ..)| !matches!(edge, Edge::Stop(last) if *last >= latest));
     }
     if found.is_empty() {
@@ -3472,9 +3539,21 @@ fn epoch_starts(
     };
     // Each series' points over `span`, by labels.
     type Points = std::collections::HashMap<crate::labels::Labels, Vec<(u64, u64)>>;
+    // A part read alone holds a bare counter's rows as the main evaluation
+    // does, which reads it from every source as one; and where the main
+    // evaluation reads every source as one (no process groups), it reaches
+    // for a row as that does.
+    let held_as = Ctx {
+        intervals: match ctx.groups {
+            None => Some(ctx.intervals()),
+            Some(_) => ctx.intervals,
+        },
+        hold_from: Some(ctx.hold_from.unwrap_or(ctx.source)),
+        ..ctx.clone()
+    };
     let points = |groups: &SourceGroups, span: (u64, u64)| -> Option<Points> {
         let series = over
-            .evaluate(ctx, (ctx.source, None, Some(groups)), span)
+            .evaluate(&held_as, (ctx.source, None, Some(groups)), span)
             .ok()?;
         Some(
             series
@@ -3544,8 +3623,8 @@ fn epoch_starts(
                     .filter_map(|(labels, pts)| {
                         let near = &pts[around(pts, at)];
                         let other = rest.get(labels).map(Vec::as_slice);
-                        let changed =
-                            !near.is_empty() && other.is_none_or(|o| o[around(o, at)] != *near);
+                        let changed = !near.is_empty()
+                            && other.is_none_or(|o| !same_points(&o[around(o, at)], near));
                         if !changed {
                             return None;
                         }
@@ -3559,7 +3638,11 @@ fn epoch_starts(
                         let other = other?;
                         pts[pts.partition_point(|(t, _)| *t < at)..]
                             .iter()
-                            .find(|p| other.binary_search(p).is_ok())
+                            .find(|(t, v)| {
+                                other
+                                    .binary_search_by_key(t, |(u, _)| *u)
+                                    .is_ok_and(|k| same_value(other[k].1, *v))
+                            })
                             .map(|(t, _)| (labels.clone(), *t))
                     })
                     .collect(),
@@ -3569,6 +3652,24 @@ fn epoch_starts(
         out.push(Restart { edge, fed });
     }
     out
+}
+
+/// Whether two inner values, as bits, are one value: the same bits, or
+/// within 1024 units in the last place of the larger, so a sum whose terms
+/// a query adds in another order (its parts listed in another order) is
+/// the same value. A term that small is no contribution.
+fn same_value(a: u64, b: u64) -> bool {
+    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+    a == b || (x - y).abs() <= 1024.0 * f64::EPSILON * x.abs().max(y.abs())
+}
+
+/// Whether two runs of inner points (time and value as bits) are the same
+/// point by point ([`same_value`]).
+fn same_points(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((s, x), (t, y))| s == t && same_value(*x, *y))
 }
 
 /// `windows` in order, those within `lookback` of each other merged into
@@ -3620,6 +3721,36 @@ fn held_reach(expr: &Expr, step_ns: u64, hold: u64) -> u64 {
     }
 }
 
+/// How long after a row each selector of `expr` may still read it, in the
+/// order of the selectors, added to `out`: [`held_reach`] along the path to
+/// that selector alone, `reach` the part of it above `expr`, and `hold` a
+/// bare counter's hold.
+fn selector_reaches(expr: &Expr, step_ns: u64, (reach, hold): (u64, u64), out: &mut Vec<u64>) {
+    match expr {
+        Expr::VectorSelector(_) | Expr::MatrixSelector(_) => {
+            out.push(reach.saturating_add(held_reach(expr, step_ns, hold)))
+        }
+        Expr::Subquery(sq) => {
+            let step = sq.step.map_or(step_ns, |s| s.as_nanos() as u64).max(1);
+            let reach = reach.saturating_add(sq.range.as_nanos() as u64);
+            selector_reaches(&sq.expr, step, (reach, hold), out)
+        }
+        Expr::Call(call) => {
+            for a in &call.args.args {
+                selector_reaches(a, step_ns, (reach, hold), out);
+            }
+        }
+        Expr::Aggregate(a) => selector_reaches(&a.expr, step_ns, (reach, hold), out),
+        Expr::Unary(u) => selector_reaches(&u.expr, step_ns, (reach, hold), out),
+        Expr::Binary(b) => {
+            selector_reaches(&b.lhs, step_ns, (reach, hold), out);
+            selector_reaches(&b.rhs, step_ns, (reach, hold), out);
+        }
+        Expr::Paren(p) => selector_reaches(&p.expr, step_ns, (reach, hold), out),
+        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => {}
+    }
+}
+
 /// The window of `windows` ([`merge_windows`] of a list holding `at`) that
 /// holds `at`.
 fn window_at(windows: &[(u64, u64)], at: u64) -> (u64, u64) {
@@ -3660,7 +3791,8 @@ fn series_epochs(restarts: &[Restart], labels: &crate::labels::Labels) -> Vec<u6
                 .filter(|(held, _)| agrees(held))
                 .map(|(_, first)| *first)
                 .min()
-                .or_else(|| rows.iter().map(|(_, first)| *first).min()),
+                .or_else(|| rows.iter().map(|(_, first)| *first).min())
+                .filter(|first| *first < u64::MAX),
             Edge::Stop(last) => Some(match &r.fed {
                 Some(fed) => fed[labels],
                 None => last.saturating_add(1),
@@ -5290,7 +5422,11 @@ where
         )));
     }
     let unheld = ctx.counter_values == CounterValues::Unheld;
-    let interval_s = ctx.source.counter_interval(metric_name).max(0.0);
+    let interval_s = ctx
+        .hold_from
+        .unwrap_or(ctx.source)
+        .counter_interval(metric_name)
+        .max(0.0);
     let staleness_ns = ctx.step_ns.max((interval_s * 1e9) as u64);
     let mut counters = ctx
         .source

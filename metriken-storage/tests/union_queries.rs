@@ -5455,3 +5455,222 @@ fn timestamp_over_a_group_is_the_sample_time() {
         }
     }
 }
+
+/// Host a restarting at 10:05:00 after 3, 6, 12 or 60 s with no rows, or
+/// leaving then, beside host b. The inner expression is evaluated past
+/// its last point (a step, or the counter's interval when longer), so an
+/// instant's last inner point is what it is in a longer query: instants
+/// and short ranges of `rate` of a subquery of `rate`, `irate` or
+/// `sum by (host) (rate(...))` give the 10:02 to 10:09 range's points just
+/// before the restart or the leave too.
+#[test]
+fn instants_equal_the_range_just_before_a_restart_or_a_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let whole = (at(10, 0, 0), at(10, 10, 0));
+    let b = || host_spec("b", 1.3, whole, &[], (None, None));
+    let mut readers = Vec::new();
+    for down in [3, 6, 12, 60] {
+        let a = host_spec("a", 0.0, whole, &[r], (None, Some((r - S, r + down * S))));
+        readers.push((
+            format!("down {down} s"),
+            archive(dir.path(), &format!("down{down}"), &[a, b()]),
+        ));
+    }
+    let a = host_spec("a", 0.0, (at(10, 0, 0), r - S), &[], (None, None));
+    readers.push((
+        "leaves".to_string(),
+        archive(dir.path(), "leaves", &[a, b()]),
+    ));
+    for (name, reader) in &readers {
+        for query in [
+            "rate(rate(cpu_cycles[1m])[1m:5s])",
+            "rate(irate(cpu_cycles[10s])[1m:5s])",
+            "rate(sum by (host) (rate(cpu_cycles[1m]))[1m:5s])",
+        ] {
+            eprintln!("{name}: {query}");
+            assert_shorter_queries_agree(
+                reader,
+                query,
+                ((r - 10 * S, r + 70 * S), 1),
+                ((r - 60 * S, r + 60 * S), 30),
+            );
+        }
+    }
+}
+
+/// Host a with rows each second leaving at 10:05, or restarting then with
+/// its rows stopped for 60 s, beside host b with rows every 10 s. The
+/// whole source holds a bare counter's row for its longest interval, 10 s,
+/// and the evaluations that find where a's stop splits
+/// `sum(max_over_time(cpu_cycles[30s:5s]))` read each source alone, so
+/// they hold a's rows that long too: the sum is split where a's held value
+/// drops out of it, and no point of `rate` of it is above the peak over
+/// the same hosts with no restart. Instants and short ranges give the
+/// 10:02 to 10:09 range's points.
+#[test]
+fn a_stop_is_found_with_rows_held_as_the_query_holds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let b = || cpu_host_spec("b", 1.3, (0, 10 * S), None);
+    let running = archive(
+        dir.path(),
+        "running",
+        &[cpu_host_spec("a", 0.0, (0, S), None), b()],
+    );
+    let mut leaving = cpu_host_spec("a", 0.0, (0, S), None);
+    leaving.rows.retain(|t| *t < r);
+    let leaves = archive(dir.path(), "leaves", &[leaving, b()]);
+    let down = archive(
+        dir.path(),
+        "down",
+        &[
+            cpu_host_spec("a", 0.0, (0, S), Some((r, 60 * S, 60 * S))),
+            b(),
+        ],
+    );
+    let query = "rate(sum(max_over_time(cpu_cycles[30s:5s]))[1m:5s])";
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    let (_, most) = peak(&by_labels(&running, query, window, Path_::Batched));
+    for (name, reader) in [("leaves", &leaves), ("down", &down)] {
+        let full = assert_shorter_queries_agree(
+            reader,
+            query,
+            ((r - 10 * S, r + 70 * S), 1),
+            ((r - 60 * S, r + 60 * S), 30),
+        );
+        let (t, v) = peak(&full);
+        assert!(
+            v <= most * (1.0 + 1e-9),
+            "{name}: {query}: {v} at +{}s, above {most}",
+            (ns(t) - at(10, 0, 0)) / S
+        );
+    }
+}
+
+/// Hosts a and b both ending at 10:05:00. `sum(max_over_time(b[30s:5s])
+/// or a)` reads b's rows back 30 s further than a's, so after a's stop
+/// (at every source's last row) a's held value drops out of the sum while
+/// b's goes on: the stop is evaluated, the sum is split there, and no
+/// point of `rate` of it is above the peak before 10:04:50. Under
+/// `max(max_over_time(cpu_cycles[30s:5s]))` the max is b's from just after
+/// the stop, where the evaluations with and without a agree, so the stop
+/// splits it there: the part after it holds one value, and from 10 s
+/// after the stop its `rate` is 0.
+#[test]
+fn a_stop_after_every_sources_last_row_is_evaluated_unless_it_splits_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = at(10, 5, 0);
+    let span = (at(10, 0, 0), r);
+    let reader = archive(
+        dir.path(),
+        "both_end",
+        &[
+            host_spec("a", 0.0, span, &[], (None, None)),
+            host_spec("b", 1.0, span, &[], (None, None)),
+        ],
+    );
+    let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
+    let query = "rate(sum(max_over_time(cpu_cycles{host=\"b\"}[30s:5s]) \
+                 or cpu_cycles{host=\"a\"})[1m:5s])";
+    for path in [Path_::Batched, Path_::PerSeries] {
+        let got = by_labels(&reader, query, window, path);
+        let before = got
+            .values()
+            .flatten()
+            .filter(|p| ns(p.0) < r - 10 * S)
+            .map(|p| p.1)
+            .fold(f64::MIN, f64::max);
+        let (t, v) = peak(&got);
+        assert!(
+            v <= before * (1.0 + 1e-9),
+            "{query} ({path:?}): {v} at +{}s, above {before}",
+            (ns(t) - at(10, 0, 0)) / S
+        );
+        assert!(
+            got.values().flatten().any(|p| ns(p.0) > r + 20 * S),
+            "{query} ({path:?}): no point 20 s after the stop"
+        );
+    }
+    let query = "rate(max(max_over_time(cpu_cycles[30s:5s]))[1m:5s])";
+    for path in [Path_::Batched, Path_::PerSeries] {
+        let got = by_labels(&reader, query, window, path);
+        let after: Vec<(f64, f64)> = got
+            .values()
+            .flatten()
+            .copied()
+            .filter(|p| (r + 10 * S..=r + 25 * S).contains(&ns(p.0)))
+            .collect();
+        assert!(
+            !after.is_empty(),
+            "{query} ({path:?}): no point after the stop"
+        );
+        for (t, v) in after {
+            assert_eq!(
+                v,
+                0.0,
+                "{query} ({path:?}) at +{}s",
+                (ns(t) - at(10, 0, 0)) / S
+            );
+        }
+    }
+}
+
+/// Eight hosts restarting 2 s apart from 10:04:50, each with its rows
+/// stopped for 12 s, beside host b. The per-series path adds a sum's
+/// terms in another order than an instant query, so the inner expression
+/// evaluated with and without a restarting host can differ in the last
+/// bits in one query and not in the other; values within 1024 units in the
+/// last place are taken as one, so each stop is split at the same inner
+/// point in both and instants give the 10:02 to 10:09 range's points on
+/// either path.
+#[test]
+fn restarts_two_seconds_apart_give_the_ranges_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let whole = (at(10, 0, 0), at(10, 10, 0));
+    const HOSTS: [&str; 8] = ["a", "c", "d", "e", "f", "g", "h", "i"];
+    let mut specs: Vec<Spec> = (0..8u64)
+        .map(|i| {
+            let ri = at(10, 4, 50) + 2 * i * S;
+            host_spec(
+                HOSTS[i as usize],
+                i as f64 * 0.4,
+                whole,
+                &[ri],
+                (None, Some((ri - S, ri + 12 * S))),
+            )
+        })
+        .collect();
+    specs.push(host_spec("b", 1.3, whole, &[], (None, None)));
+    let reader = archive(dir.path(), "many", &specs);
+    let query = "rate(sum(rate(cpu_cycles[1m]))[1m:5s])";
+    let close = |g: f64, w: f64| (g - w).abs() <= 1e-9 * w.abs().max(1.0);
+    for (path, t) in [Path_::Batched, Path_::PerSeries]
+        .into_iter()
+        .flat_map(|p| {
+            (at(10, 4, 45)..=at(10, 5, 30))
+                .step_by(S as usize)
+                .map(move |t| (p, t))
+        })
+    {
+        let full = by_labels(&reader, query, (at(10, 2, 0), at(10, 9, 0), 1.0), path);
+        let got = instant_by_labels(&reader, query, t);
+        let want: BTreeMap<&Labels, f64> = full
+            .iter()
+            .filter_map(|(l, pts)| pts.iter().find(|p| ns(p.0) == t).map(|p| (l, p.1)))
+            .collect();
+        let at_s = (t - at(10, 0, 0)) / S;
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            want.keys().copied().collect::<Vec<_>>(),
+            "{query} at +{at_s}s ({path:?})"
+        );
+        for (labels, (_, g)) in &got {
+            assert!(
+                close(*g, want[labels]),
+                "{query} at +{at_s}s ({path:?}): {g} against {}",
+                want[labels]
+            );
+        }
+    }
+}
