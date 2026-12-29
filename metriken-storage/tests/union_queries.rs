@@ -2033,19 +2033,20 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
 
 /// A row of an epoch followed by the next within the hold is no stop, when
 /// the rows are further apart than a step and the range: with rows every
-/// 90 s (the hold 90 s), host a's from 10:00:00 and host b's from 10:00:45,
-/// so that b's last row is after a's, `rate`, `increase` and `irate` of
-/// `cpu_cycles[1m:5s]`, `sum(cpu_cycles)[1m:5s]` and `max(cpu_cycles)[1m:5s]`
-/// give the 7-minute range's points as instants every 5 s and as 30 s
-/// ranges, though a short query reads rows only up to a minute and a step
-/// past its end. (Read as a stop, a host's last row in a short query would
-/// split `max` where the other host's counter overtakes it.)
+/// 150 s (the hold 150 s), host a's from 10:00:00 and host b's from
+/// 10:00:30, so that the hosts' last rows differ, `rate`, `increase` and
+/// `irate` of `cpu_cycles[1m:5s]`, `sum(cpu_cycles)[1m:5s]` and
+/// `max(cpu_cycles)[1m:5s]` give the 7-minute range's points as instants
+/// every 5 s and as 30 s ranges, though a short query reads rows only up
+/// to a minute and a step past its end. (Read as a stop, a host's last row
+/// in a short query would split `max` where the other host's newer row
+/// overtakes it, 30 s on.)
 #[test]
 fn rows_further_apart_than_the_range_are_no_stop() {
     let dir = tempfile::tempdir().unwrap();
     let sparse = |host: &'static str, phase: f64, first: u64| {
         let mut s = host_spec(host, phase, (first, at(10, 10, 0)), &[], (None, None));
-        s.rows = rows(first, at(10, 10, 0), 90 * S);
+        s.rows = rows(first, at(10, 10, 0), 150 * S);
         s
     };
     let reader = archive(
@@ -2053,7 +2054,7 @@ fn rows_further_apart_than_the_range_are_no_stop() {
         "sparse",
         &[
             sparse("a", 0.0, at(10, 0, 0)),
-            sparse("b", 1.3, at(10, 0, 45)),
+            sparse("b", 1.3, at(10, 0, 30)),
         ],
     );
     for f in ["rate", "increase", "irate"] {
