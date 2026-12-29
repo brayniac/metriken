@@ -1713,9 +1713,10 @@ fn a_restart_with_downtime_is_split_where_the_rows_stop() {
 /// within the hold (rows stop at 10:04:59 and resume at 10:05:03, the hold
 /// 5 s) is no stop: the inner point at 10:05:00 reads the old epoch's last
 /// row and stays with the old epoch's points. Up to 10:05:00, `rate` and
-/// `increase` of `cpu_cycles{host="a"}[1m:5s]` and of
-/// `sum(cpu_cycles)[1m:5s]` at the multiples of 5 s give what they give
-/// over the same rows with no restart.
+/// `increase` of `cpu_cycles{host="a"}[1m:5s]`, `sum(cpu_cycles)[1m:5s]`
+/// and `max(cpu_cycles)[1m:5s]` at the multiples of 5 s give what they give
+/// over the same rows with no restart. (Read as a stop, a's last row would
+/// split `max` at 10:05:00, where b's counter is above a's new epoch's.)
 #[test]
 fn a_first_row_within_the_hold_leaves_the_point_before_it_in_the_old_epoch() {
     let dir = tempfile::tempdir().unwrap();
@@ -1735,7 +1736,11 @@ fn a_first_row_within_the_hold_leaves_the_point_before_it_in_the_old_epoch() {
     );
     let window = (at(10, 2, 0), r, 1.0);
     for f in ["rate", "increase"] {
-        for inner in ["cpu_cycles{host=\"a\"}", "sum(cpu_cycles)"] {
+        for inner in [
+            "cpu_cycles{host=\"a\"}",
+            "sum(cpu_cycles)",
+            "max(cpu_cycles)",
+        ] {
             let query = format!("{f}({inner}[1m:5s])");
             for path in [Path_::Batched, Path_::PerSeries] {
                 let on_steps = |reader: &ArchiveReader| -> Vec<(f64, f64)> {
@@ -2030,9 +2035,11 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
 /// the rows are further apart than a step and the range: with rows every
 /// 90 s (the hold 90 s), host a's from 10:00:00 and host b's from 10:00:45,
 /// so that b's last row is after a's, `rate`, `increase` and `irate` of
-/// `cpu_cycles[1m:5s]` and of `sum(cpu_cycles)[1m:5s]` give the 7-minute
-/// range's points as instants every 5 s and as 30 s ranges, though a short
-/// query reads rows only up to a minute and a step past its end.
+/// `cpu_cycles[1m:5s]`, `sum(cpu_cycles)[1m:5s]` and `max(cpu_cycles)[1m:5s]`
+/// give the 7-minute range's points as instants every 5 s and as 30 s
+/// ranges, though a short query reads rows only up to a minute and a step
+/// past its end. (Read as a stop, a host's last row in a short query would
+/// split `max` where the other host's counter overtakes it.)
 #[test]
 fn rows_further_apart_than_the_range_are_no_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -2050,7 +2057,7 @@ fn rows_further_apart_than_the_range_are_no_stop() {
         ],
     );
     for f in ["rate", "increase", "irate"] {
-        for inner in ["cpu_cycles", "sum(cpu_cycles)"] {
+        for inner in ["cpu_cycles", "sum(cpu_cycles)", "max(cpu_cycles)"] {
             let query = format!("{f}({inner}[1m:5s])");
             let full = assert_shorter_queries_agree(
                 &reader,
@@ -2303,8 +2310,11 @@ fn a_stop_leaves_a_series_of_one_source_whole() {
 /// stop splits the sum where that value no longer counts (where the inner
 /// expression evaluated without a agrees with it), so the drop is no reset:
 /// no point of `rate` of it is above the peak over the same hosts with no
-/// restart. The same holds for `sum(rate(cpu_cycles[1m]))`, and instants
-/// and short ranges give the 10:02 to 10:09 range's points.
+/// restart. The same holds for a leaving a where the value is held 2 m,
+/// past the range either side of the stop that finds what a source feeds
+/// (the window reaches as far past the stop as the inner expression reads
+/// back), and for `sum(rate(cpu_cycles[1m]))`; instants and short ranges
+/// give the 10:02 to 10:09 range's points.
 #[test]
 fn a_stop_splits_a_sum_where_the_held_value_drops_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -2335,10 +2345,17 @@ fn a_stop_splits_a_sum_where_the_held_value_drops_out() {
     let window = (at(10, 2, 0), at(10, 9, 0), 1.0);
     for query in [
         "rate(sum(max_over_time(cpu_cycles[30s:5s]))[1m:5s])",
+        "rate(sum(max_over_time(cpu_cycles[2m:5s]))[1m:5s])",
         "rate(sum(rate(cpu_cycles[1m]))[1m:5s])",
     ] {
         let (_, most) = peak(&by_labels(&running, query, window, Path_::Batched));
-        for (name, reader) in [("down", &down), ("leaves", &leaves)] {
+        // Held 2 m, a's old values outlast its new epoch's first row, and
+        // their dropping out after that start reads as a reset.
+        let readers = match query.contains("[2m:5s]") {
+            true => vec![("leaves", &leaves)],
+            false => vec![("down", &down), ("leaves", &leaves)],
+        };
+        for (name, reader) in readers {
             let full = assert_shorter_queries_agree(
                 reader,
                 query,
