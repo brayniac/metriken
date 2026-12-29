@@ -11,85 +11,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Added:** `rate`, `irate`, `increase` and `deriv` take a subquery, as the
   `*_over_time` functions do: `rate(sum(c)[5m:15s])`, `deriv(avg(g)[10m:1m])`.
-  The inner expression is evaluated at the multiples of the subquery's step
-  and its points are taken as samples. `rate` and `increase` treat them as
-  this crate's `rate(c[range])` treats a counter's samples, not as
-  Prometheus does: a decrease between two points is a counter reset, with
-  the later point as the increase, and the values are interpolated to the
-  window's edges, with no extrapolation. So at the multiples of 5 s,
-  `rate(c[1m:5s])` of a counter with a sample at each equals `rate(c[1m])`
-  (when the range is a multiple of the step).
-  A reset between two inner points loses the increase before it, and in
-  `sum(c)` a reset of one series reads as a reset of the sum, as in
-  Prometheus. Where a source's rows of the counter start or stop, `rate`,
-  `increase` and `irate` read the inner points on either side apart, as
-  `rate(c[range])` reads each producer epoch. The sources are an archive's
-  recordings and the files of a `ParquetBuilder` of several; a
-  `ParquetReader` of one file, a `SegmentedParquetReader`, a `MemoryStore`
-  and a `UnionMetricsSource` are one source, and nothing in them is split.
-  The rows start at each epoch's first row: after a restart, and where a
-  source joins. They stop at an epoch's last row when no row of the source
-  follows within the step (or the counter's interval, if longer): before a
-  restart with longer downtime, and where a source leaves. A start splits
-  a series at its first inner point at or after the row. A stop splits a
-  series only where other sources' values go on into it, at the first
-  inner point that no longer reads the stopped epoch; a series of one
-  source alone ends there, or is held by its own expression. So across
-  such a restart a series of `sum(c)` has three parts: up to where the old
-  epoch's values drop out, the downtime, and from the new epoch's first
-  row. `increase` sums each part's increase within the window, so a
-  restart, a source joining and a source leaving add no increase, and
-  `rate(c[r:s])` stays `rate(c[r])` at the multiples of `s` when the
-  restart is at one. Each part's increase runs from its first inner point
-  to its last, so the increase between the last inner point before a
-  restart and the old epoch's last row is not counted: `increase(c[r:s])`
-  can be less than `increase(c[r])` by up to one step's increase. With an
-  inner point at each sample, the two agree.
-  A series is split only where the sources that feed it start or stop,
-  whatever its labels: a source feeds a series when evaluating the inner
-  expression without that source's producer changes the series' inner
-  points within the range either side, or removes the series. So `sum(c)`
-  is split at every source's edges, `sum by (zone) (c)` at those of the
-  sources in its zone, `sum(c{k="a"}) + sum(c{k="b"})` at a's and b's,
-  `c and on() d` at its `c`'s source's, `x or y` at those of the side it is
-  taken from, and a series `label_replace` renamed at its source's. Where
-  the inner expression cannot be evaluated without a source, every series
-  is split at that source's edges. An inner expression of selectors,
-  subqueries and functions of one vector argument is evaluated again once
-  around each edge over the edge's producer alone. Any other is evaluated
-  again over every source and over every source but each producer with an
-  edge, both over one span around that producer's edges, so for an
-  aggregation or a binary operator the work grows with the number of
-  producers starting or stopping in the query times the number of sources,
-  with no bound. At a start the split removes the reset only where each
-  inner point after it reads the new epoch (the counter, an aggregate of
-  it, or `rate` of it): an expression whose window reaches back past the
-  start (`max_over_time(c[20s:5s])`) carries the old epoch's values past
-  the split, and their dropping out reads as a reset. A series that stops
-  or starts while its source's other series go on, and a gap in a source's
-  rows inside one epoch, are not split: an aggregate over them reads the
-  change as a reset or an increase, as Prometheus does for
-  `rate(sum(c)[r:s])`; `sum(rate(c[r]))` does not.
-  `irate` is the rate between the last two points in `(t − range, t]`.
-  `deriv` is the least-squares slope of the inner points in
-  `(t − range, t]`, with no reset handling. The points carry no band and
-  no metric name.
-  Inside a subquery a bare counter selector now reads the counter's values
-  where it used to be refused, so `max_over_time(c[1m:5s])` evaluates too.
-  Under these four functions its inner points stop at the counter's last
-  sample and skip gaps in its samples (a `*_over_time` still holds the
-  value), and with `offset` or `@` it is refused. A series' data ends at
-  an inner point with no next inner point within the range (rounded up to
-  whole steps) after it: the four give a point for less than a step past
-  it and none after, until the next inner point; `rate` and `increase`
-  hold the value at that point. So across a gap longer than the range,
-  where `rate(c[1m])` interpolates, `rate(c[1m:5s])` has no value. A
-  shorter gap spanning the query's end is interpolated across as in a
-  longer query: the inner expression is read up to the range past the
-  end. An instant query at a counter's newest sample has a value when an
-  inner point is within a step before it, and up to a step past the end of
-  the data `rate(c[1m:5s])` can give a value where `rate(c[1m])` gives
-  none.
+  The inner expression is evaluated at the multiples of the subquery's step,
+  and its points are read as samples.
+  - `rate` and `increase` follow this crate's `rate(c[range])`, not
+    Prometheus: they interpolate to the window's edges and do not
+    extrapolate. A decrease between two points is a counter reset, so in
+    `sum(c)` a reset of one series reads as a reset of the sum.
+  - `irate` is the rate between the last two points in `(t − range, t]`, and
+    `deriv` the least-squares slope of the points there, with no reset
+    handling.
+  - A restart, or a source joining or leaving, adds no increase to `rate`,
+    `irate` or `increase`, where the sources are an archive's recordings or
+    the label sets of a `ParquetBuilder` (files with one label set are one
+    source). Other readers are one source, and a restart there reads as a
+    reset. `increase` leaves out what the counter rose between the inner
+    point nearest each restart and the restart, less than a step's increase
+    on each side.
+  - Not covered: one series that starts or stops while its source's others go
+    on, a gap in a source's rows, and an inner expression that reaches back
+    past a restart (`max_over_time(c[20s:5s])`). An aggregate over these
+    can show a reset or an increase; `sum(rate(c[range]))` does not.
+  - Over an aggregation or a binary operator, the cost grows with the number
+    of sources starting or stopping in the query times the number of sources,
+    with no bound.
+  - Values stop less than a step after a series' last inner point, and
+    across a gap longer than the range, where `rate(c[range])` interpolates.
+  - The points carry no band and no metric name.
+
+  The crate documentation gives the full rules.
+
+- **Added:** inside a subquery a bare counter selector reads the counter's
+  values, so `max_over_time(c[1m:5s])` evaluates. With `offset` or `@` it is
+  refused.
 
 ### metriken-query 0.54.1
 

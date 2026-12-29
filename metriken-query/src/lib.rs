@@ -76,103 +76,128 @@
 //!   held value would be taken as a sample. With `offset` or `@` it is
 //!   refused.
 //! * `rate`, `increase`, `irate` and `deriv` of a subquery take its inner
-//!   points as samples. `rate` and `increase` follow this crate's
-//!   `rate(c[r])`, not Prometheus's extrapolation: the points are a
-//!   counter's samples (a decrease is a reset, the later point the
-//!   increase), interpolated to `t − r` and `t`, so the inner grid runs
-//!   from the multiple of `s` a step before the first window's start to
-//!   the one at or after the query's end, and a window starts at its first
-//!   point when none is within `s` before `t − r`. A series' data ends at an
-//!   inner point with no next inner point within `r` (rounded up to whole
-//!   steps) after it: all four give a point for less than `s` past it and
-//!   none after, until the next inner point, from which the values resume
-//!   as for a series starting there; `rate` and `increase` hold the value
-//!   at that point, over `[last − r, last]`. So across a gap in the inner
-//!   points longer than `r`, unlike `rate(c[r])`, which interpolates across
-//!   any gap, `rate(c[r:s])` has no value. To tell a shorter gap spanning
-//!   the query's end from the end of the data, the inner expression is
-//!   evaluated past the end, over `r` rounded up to whole steps (and the
-//!   lookback before it), so a gap is interpolated across as in a longer
-//!   query and a value does not depend on where the query ends. An
-//!   instant query at a counter's newest sample has a value when an inner
-//!   point is within `s` before it (there is one when the counter's samples
-//!   either side of the last multiple of `s` are no further apart than `s`,
-//!   or its interval when that is longer), and up to `s` past the end of
-//!   the data there can be a value where `rate(c[r])` has none. At the
-//!   multiples of `s`, over a counter with a sample at each, when `r` is a
-//!   multiple of `s`, `rate(c[r:s])` is `rate(c[r])`. A reset between two
-//!   inner points loses the increase before it, and in `sum(c)` a reset of
-//!   one series reads as a reset of the sum, as in Prometheus. Where a
-//!   source's rows of a counter the inner expression reads start or stop,
-//!   `rate`, `increase` and `irate` read the inner points on either side
-//!   apart, as `rate(c[r])` reads each producer epoch. The sources are the
-//!   recordings of an archive (`ArchiveReader`, with the `archive` feature)
-//!   and the files of a [`ParquetBuilder`] of several. A [`ParquetReader`]
-//!   of one file, a [`SegmentedParquetReader`], a [`MemoryStore`] and a
-//!   [`UnionMetricsSource`] are one source with no epochs, and nothing in
-//!   them is split, a restart included. The rows start at each epoch's
-//!   first row of the counter: after a restart, and where a
-//!   source's first epoch begins inside the query (a source that joins).
-//!   Each series of the counter starts at its own first row. They stop at
-//!   an epoch's last row when the source has no row of the counter within
-//!   `s` (or the counter's interval, when that is longer) after it: before
-//!   a restart with downtime longer than that, and where a source leaves.
-//!   An epoch with no row of the counter has no edge of its own, and
-//!   neither a gap inside one epoch nor the end of a partial copy of a
-//!   source is a stop. A start splits a series at the first inner point at
-//!   or after the row. A stop splits a series only where another source's
-//!   values go on into it: at the first inner point after the stop that no
-//!   longer reads the stopped epoch, where the inner expression evaluated
-//!   without the source agrees with it. A series of one source alone (an
-//!   inner expression of selectors, subqueries and functions of one vector
-//!   argument) ends at a stop, or its own expression holds the last values,
-//!   and is not split. So across a restart with longer downtime a series of
-//!   `sum(c)` has three parts: up to where the old epoch's values drop out,
-//!   the downtime (the other sources only), and from the new epoch's first
-//!   row. Each part gives a point for less than `s` past its last inner
-//!   point, as at the end of any data, and the part after from its second
-//!   inner point. `increase` sums each part's own increase within the
-//!   window, as `increase(c[r])` sums each epoch's. So a restart, a source
-//!   joining and a source leaving add no increase, and `rate(c[r:s])` stays
-//!   `rate(c[r])` at the multiples of `s` when the restart is at one. Each
-//!   part's increase runs from its first inner point to its last, so the
-//!   increase between the last inner point before a restart and the old
-//!   epoch's last row is not counted: `increase(c[r:s])` can be less than
-//!   `increase(c[r])` by up to one step's increase. With an inner point at
-//!   each sample, the two agree. A series is split only at the edges of the
-//!   sources whose series feed it, whatever its labels. A source feeds a
-//!   series when leaving out its producer's sources changes the series'
-//!   inner points within the range (rounded up to whole steps) either side
-//!   of the edge, or removes the series. The inner expression is evaluated
-//!   again only around the edges, over that range either side of each (past
-//!   a stop, as far again as the inner expression reads back) and the
-//!   lookback before. One of selectors, subqueries and functions of one
-//!   vector argument is evaluated over each producer with an edge alone,
-//!   and a series is fed where that gives it inner points there. Any other
-//!   is evaluated over every source and over every source but each producer
-//!   with an edge, both over the same span around that producer's edges;
-//!   without the producer, a metric only it holds gives no series. So for
-//!   an aggregation or a binary operator the work grows with the number of
-//!   producers whose rows start or stop in the query times the number of
-//!   sources, with no bound.
-//!   So a series of `c` is split at its own source's edges, one of
-//!   `sum(c)` at every source's, one of `sum by (zone) (c)` at those of the
-//!   sources in its zone, one of `sum(c{k="a"}) + sum(c{k="b"})` at a's and
-//!   b's, one of `c and on() d` at its `c`'s source's, one of `x or y` at
-//!   those of the side it is taken from, and one `label_replace` renamed at
-//!   its source's. Where that evaluation fails, every series is split at the
-//!   source's edges. At a start the split removes the reset only where each
-//!   inner point after it reads the new epoch (the counter, an aggregate of
-//!   it, or `rate` of it): an expression whose window reaches back past the
-//!   start (`max_over_time(c[20s:5s])`) carries the old epoch's values past
-//!   the split, and their dropping out reads as a reset. A series of a
-//!   counter that stops or starts while its source's other series go on,
-//!   and a gap in a source's rows inside one epoch, are not split: an
-//!   aggregate over them reads the change as a reset or an increase, as
-//!   Prometheus does for `rate(sum(c)[r:s])`; `sum(rate(c[r]))` does not.
-//!   `irate` is the rate between the last two inner points in `(t − r, t]`,
-//!   a decrease a reset. `deriv` is the least-squares slope of the inner
-//!   points in `(t − r, t]`, with no reset handling, across a restart too.
+//!   points as samples.
+//!   * Grid and edges. `rate` and `increase` follow this crate's
+//!     `rate(c[r])`, not Prometheus's extrapolation: the points are a
+//!     counter's samples (a decrease is a reset, the later point the
+//!     increase), interpolated to `t − r` and `t`. So the inner grid runs
+//!     from the multiple of `s` a step before the first window's start to
+//!     the one at or after the query's end, and a window starts at its
+//!     first point when none is within `s` before `t − r`. At the multiples
+//!     of `s`, over a counter with a sample at each, when `r` is a multiple
+//!     of `s`, `rate(c[r:s])` is `rate(c[r])`. A reset between two inner
+//!     points loses the increase before it, and in `sum(c)` a reset of one
+//!     series reads as a reset of the sum, as in Prometheus.
+//!   * End of the data. A series' data ends at an inner point with no next
+//!     inner point within `r` (rounded up to whole steps) after it: all four
+//!     give a point for less than `s` past it and none after, until the
+//!     next inner point, from which the values resume as for a series
+//!     starting there; `rate` and `increase` hold the value at that point,
+//!     over `[last − r, last]`. So across a gap in the inner points longer
+//!     than `r`, unlike `rate(c[r])`, which interpolates across any gap,
+//!     `rate(c[r:s])` has no value. To tell a shorter gap spanning the
+//!     query's end from the end of the data, the inner expression is
+//!     evaluated past the end, over `r` rounded up to whole steps (and the
+//!     lookback before it), so a gap is interpolated across as in a longer
+//!     query. Each evaluation of the inner expression also runs a step past
+//!     its last point (or a counter's interval, when that is longer) and
+//!     drops the points there, so its last point is what it is in a longer
+//!     query. So a value does not depend on where the query ends, apart
+//!     from where the inner expression's own value does: a selector `rate`
+//!     whose value at an instant differs from a range's there. An instant
+//!     query at a counter's newest sample has a value when an inner point
+//!     is within `s` before it (there is one when the counter's samples
+//!     either side of the last multiple of `s` are no further apart than
+//!     `s`, or its interval when that is longer), and up to `s` past the end
+//!     of the data there can be a value where `rate(c[r])` has none.
+//!   * Restarts and sources. Where a source's rows of a counter the inner
+//!     expression reads start or stop, `rate`, `increase` and `irate` read
+//!     the inner points on either side apart, as `rate(c[r])` reads each
+//!     producer epoch. The sources are the recordings of an archive
+//!     (`ArchiveReader`, with the `archive` feature) and the label sets of a
+//!     [`ParquetBuilder`]: the files given one label set (slices of one
+//!     recording) are one source. The rows start at each epoch's first row
+//!     of the counter: after a restart, and where a source's first epoch
+//!     begins inside the query (a source that joins). Each series of the
+//!     counter starts at its own first row. They stop at an epoch's last
+//!     row when the source has no row of the counter within `s` (or the
+//!     counter's interval, when that is longer) after it: before a restart
+//!     with downtime longer than that, and where a source leaves. A start
+//!     splits a series at the first inner point at or after the row. A stop
+//!     splits a series only where another source's values go on into it: at
+//!     the first inner point after the stop that no longer reads the stopped
+//!     epoch, where the inner expression evaluated without the source agrees
+//!     with it (to within rounding: 1024 units in the last place). A series
+//!     of one source alone (an inner expression of selectors, subqueries and
+//!     functions of one vector argument) ends at a stop, or its own
+//!     expression holds the last values, and is not split. So across a
+//!     restart with longer downtime a series of `sum(c)` has three parts: up
+//!     to where the old epoch's values drop out, the downtime (the other
+//!     sources only), and from the new epoch's first row. Each part gives a
+//!     point for less than `s` past its last inner point, as at the end of
+//!     any data, and the part after from its second inner point. `increase`
+//!     sums each part's own increase within the window, as `increase(c[r])`
+//!     sums each epoch's. So a restart, a source joining and a source
+//!     leaving add no increase, and `rate(c[r:s])` stays `rate(c[r])` at the
+//!     multiples of `s` when the restart is at one. Each part's increase
+//!     runs from its first inner point to its last, so the rise between the
+//!     last inner point before a restart and the old epoch's last row, and
+//!     between the new epoch's first row and its first inner point, is not
+//!     counted: `increase(c[r:s])` can be less than `increase(c[r])` by less
+//!     than one step's increase each side of each restart. With an inner
+//!     point at each sample, the two agree.
+//!   * Which series a source's edges split. A series is split only at the
+//!     edges of the sources whose series feed it, whatever its labels. A
+//!     source feeds a series when leaving out its producer's sources
+//!     changes the series' inner points within `r` (rounded up to whole
+//!     steps) either side of the edge, or removes the series; without the
+//!     producer, a metric only it holds gives no series. So a series of `c`
+//!     is split at its own source's edges, one of `sum(c)` at every
+//!     source's, one of `sum by (zone) (c)` at those of the sources in its
+//!     zone, one of `sum(c{k="a"}) + sum(c{k="b"})` at a's and b's, one of
+//!     `c and on() d` at its `c`'s source's, one of `x or y` at those of the
+//!     side it is taken from, and one `label_replace` renamed at its
+//!     source's. Where that evaluation fails, every series is split at the
+//!     source's edges. At a start the split removes the reset only where
+//!     each inner point after it reads the new epoch (the counter, an
+//!     aggregate of it, or `rate` of it): an expression whose window reaches
+//!     back past the start (`max_over_time(c[20s:5s])`) carries the old
+//!     epoch's values past the split, and their dropping out reads as a
+//!     reset.
+//!   * Limits. A [`ParquetReader`] of one file, a
+//!     [`SegmentedParquetReader`], a [`MemoryStore`] and a
+//!     [`UnionMetricsSource`] are one source with no epochs, and nothing in
+//!     them is split, a restart included. An epoch with no row of the
+//!     counter has no edge of its own, and neither a gap inside one epoch
+//!     nor the end of a partial copy of a source is a stop. A series of a
+//!     counter that stops or starts while its source's other series go on,
+//!     and a gap in a source's rows inside one epoch, are not split: an
+//!     aggregate over them reads the change as a reset or an increase, as
+//!     Prometheus does for `rate(sum(c)[r:s])`; `sum(rate(c[r]))` does not.
+//!   * Cost. The inner expression is evaluated again only around the edges,
+//!     over `r` (rounded up to whole steps) either side of each (past a
+//!     stop, as far again as the inner expression reads back) and the
+//!     lookback before. One of selectors, subqueries and functions of one
+//!     vector argument is evaluated over each producer with an edge alone,
+//!     and a series is fed where that gives it inner points there. Any other
+//!     is evaluated over every source and over every source but each
+//!     producer with an edge, both over the same span around that
+//!     producer's edges. So for an aggregation or a binary operator the work
+//!     grows with the number of producers whose rows start or stop in the
+//!     query times the number of sources, with no bound. A stop at or after
+//!     every source's last row (a query over whole recordings) costs no
+//!     evaluation when the inner expression only adds the values its
+//!     selectors read (selectors, `sum`, `avg` and `count` of them, `+`,
+//!     `-`, `*` and `/` between them, and `sum_over_time`, `avg_over_time`,
+//!     `max_over_time`, `min_over_time` and `last_over_time` of a subquery
+//!     of one) and reads every source back as far; any other is evaluated
+//!     there. A series' first row is read forward from its epoch's start no
+//!     further than the last inner point, so an epoch that runs long past
+//!     the query is not read to its end.
+//!   * `irate` is the rate between the last two inner points in
+//!     `(t − r, t]`, a decrease a reset. `deriv` is the least-squares slope
+//!     of the inner points in `(t − r, t]`, with no reset handling, across a
+//!     restart too.
 //! * An unstrided histogram function (`histogram_quantile(q, h)`,
 //!   `histogram_quantiles([..], h)`, `histogram_count(h)`, `histogram_sum(h)`,
 //!   `histogram_mean(h)`, `histogram_irate(h)`, and `histogram_heatmap(h)`,
