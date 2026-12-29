@@ -1358,7 +1358,6 @@ impl QueryEngine {
 
     /// An engine over `source`, whose recordings `recordings` lists, each a
     /// part of its own, none of them a process group.
-    #[cfg_attr(not(feature = "archive"), allow(dead_code))]
     pub(crate) fn with_recordings(
         source: Arc<dyn DataSource>,
         recordings: streaming::per_source::SourceGroups,

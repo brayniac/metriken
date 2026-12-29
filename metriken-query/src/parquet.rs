@@ -12,6 +12,7 @@ use bytes::Bytes;
 
 use crate::buffer_pool::BufferPool;
 use crate::labels::Labels;
+use crate::promql::streaming::per_source::{Part, SourceGroups};
 use crate::promql::{QueryEngine, QueryError, QueryResult};
 use crate::{DataSource, MetricsSource, QueryOptions};
 
@@ -638,8 +639,35 @@ impl ParquetBuilder {
             .collect();
         let inner = Arc::new(MultiParquetSource { files: files? });
         let ds: Arc<dyn DataSource> = inner.clone();
+        let engine = match inner.files.len() {
+            1 => QueryEngine::new(ds),
+            // Each file a part of its own, under its labels, for a function
+            // of a subquery to find where a file's rows start and stop, as
+            // an archive's recordings are.
+            _ => {
+                let singles: Vec<Arc<dyn DataSource>> = inner
+                    .files
+                    .iter()
+                    .map(|file| {
+                        Arc::new(MultiParquetSource {
+                            files: vec![file.clone()],
+                        }) as Arc<dyn DataSource>
+                    })
+                    .collect();
+                let recordings = SourceGroups {
+                    parts: singles
+                        .iter()
+                        .map(|s| Part::Single(Arc::clone(s)))
+                        .collect(),
+                    conflicts: Default::default(),
+                    wholes: singles,
+                    partial: false,
+                };
+                QueryEngine::with_recordings(ds, recordings)
+            }
+        };
         Ok(ParquetReader {
-            engine: QueryEngine::new(ds),
+            engine,
             inner,
             filename,
         })
@@ -960,6 +988,70 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         buf
+    }
+
+    /// A table of counter `c` with a row each second from `from` to `to`
+    /// seconds, counting 1000 a second from 1e12.
+    fn counting_table(from: u64, to: u64) -> Vec<u8> {
+        let ts: Vec<u64> = (from..=to).map(|s| s * 1_000_000_000).collect();
+        let vals: Vec<u64> = (from..=to)
+            .map(|s| 1_000_000_000_000 + (s - from) * 1000)
+            .collect();
+        build_table(vec![
+            (
+                Field::new("timestamp", DataType::UInt64, false),
+                Arc::new(UInt64Array::from(ts)) as ArrayRef,
+            ),
+            (
+                counter_field("c"),
+                Arc::new(UInt64Array::from(vals)) as ArrayRef,
+            ),
+        ])
+    }
+
+    /// Two files composed by `ParquetBuilder`, host a's from 1 s to 600 s
+    /// and host b's from 1 s to 300 s (b leaving) or from 300 s to 600 s (b
+    /// joining). `sum(c)` drops or rises by b's 1e12 there, and `rate`,
+    /// `irate` and `increase` of `sum(c)[1m:5s]` read the inner points on
+    /// either side of b's first or last row apart, so the change is neither
+    /// a reset nor an increase: each stays within the sum's 2000 a second.
+    #[test]
+    fn a_file_that_leaves_or_joins_splits_a_subquery() {
+        let a = counting_table(1, 600);
+        for (name, b) in [
+            ("leaves", counting_table(1, 300)),
+            ("joins", counting_table(300, 600)),
+        ] {
+            let reader = ParquetBuilder::new()
+                .bytes_labeled(a.clone(), Labels::from(&[("host", "a")][..]))
+                .bytes_labeled(b, Labels::from(&[("host", "b")][..]))
+                .build()
+                .unwrap();
+            for (f, limit) in [
+                ("rate", 2100.0),
+                ("irate", 2100.0),
+                ("increase", 2100.0 * 60.0),
+            ] {
+                let query = format!("{f}(sum(c)[1m:5s])");
+                let QueryResult::Matrix { result, .. } =
+                    reader.query_range(&query, 120.0, 500.0, 1.0).unwrap()
+                else {
+                    panic!("{query}: not a matrix");
+                };
+                let values: Vec<(f64, f64)> = result
+                    .iter()
+                    .flat_map(|s| s.values.iter().copied())
+                    .collect();
+                assert!(
+                    values.len() > 300,
+                    "{name}: {query}: {} points",
+                    values.len()
+                );
+                for (t, v) in values {
+                    assert!(v <= limit, "{name}: {query}: {v} at {t}");
+                }
+            }
+        }
     }
 
     const WIN_TS: [u64; 4] = [1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000];
