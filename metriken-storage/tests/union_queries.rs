@@ -1928,12 +1928,13 @@ fn a_source_that_joins_is_split_at_its_first_row() {
     }
 }
 
-/// Two restarts of one source further apart than an edge's window (10:04
-/// and 10:07, the window 1 m either side): each splits the series its
-/// source feeds, so `rate`, `increase` and `irate` of `cpu_cycles[1m:5s]`
-/// (found by evaluating the source's group alone) and of
-/// `sum(cpu_cycles)[1m:5s]` (found by leaving the group out) stay within
-/// the counters' rate.
+/// Two restarts of one source 210 s apart (10:03:30 and 10:07:00), further
+/// than two edge windows and a lookback (each window 1 m either side of
+/// its edge, the lookback 1 m), so each is evaluated over a window of its
+/// own: each splits the series its source feeds, so `rate`, `increase` and
+/// `irate` of `cpu_cycles[1m:5s]` (found by evaluating the source's group
+/// alone) and of `sum(cpu_cycles)[1m:5s]` (found by leaving the group out)
+/// stay within the counters' rate.
 #[test]
 fn two_restarts_far_apart_each_split_what_they_feed() {
     let dir = tempfile::tempdir().unwrap();
@@ -1942,7 +1943,13 @@ fn two_restarts_far_apart_each_split_what_they_feed() {
         dir.path(),
         "twice",
         &[
-            host_spec("a", 0.0, whole, &[at(10, 4, 0), at(10, 7, 0)], (None, None)),
+            host_spec(
+                "a",
+                0.0,
+                whole,
+                &[at(10, 3, 30), at(10, 7, 0)],
+                (None, None),
+            ),
             host_spec("b", 1.3, whole, &[], (None, None)),
         ],
     );
@@ -2021,25 +2028,27 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
 
 /// A row of an epoch followed by the next within the hold is no stop, when
 /// the rows are further apart than a step and the range: with rows every
-/// 90 s (the hold 90 s), `rate`, `increase` and `irate` of
+/// 90 s (the hold 90 s), host a's from 10:00:00 and host b's from 10:00:45,
+/// so that b's last row is after a's, `rate`, `increase` and `irate` of
 /// `cpu_cycles[1m:5s]` and of `sum(cpu_cycles)[1m:5s]` give the 7-minute
 /// range's points as instants every 5 s and as 30 s ranges, though a short
 /// query reads rows only up to a minute and a step past its end.
 #[test]
 fn rows_further_apart_than_the_range_are_no_stop() {
     let dir = tempfile::tempdir().unwrap();
-    let sparse = |host: &'static str, phase: f64| {
-        let mut s = host_spec(
-            host,
-            phase,
-            (at(10, 0, 0), at(10, 10, 0)),
-            &[],
-            (None, None),
-        );
-        s.rows = rows(at(10, 0, 0), at(10, 10, 0), 90 * S);
+    let sparse = |host: &'static str, phase: f64, first: u64| {
+        let mut s = host_spec(host, phase, (first, at(10, 10, 0)), &[], (None, None));
+        s.rows = rows(first, at(10, 10, 0), 90 * S);
         s
     };
-    let reader = archive(dir.path(), "sparse", &[sparse("a", 0.0), sparse("b", 1.3)]);
+    let reader = archive(
+        dir.path(),
+        "sparse",
+        &[
+            sparse("a", 0.0, at(10, 0, 0)),
+            sparse("b", 1.3, at(10, 0, 45)),
+        ],
+    );
     for f in ["rate", "increase", "irate"] {
         for inner in ["cpu_cycles", "sum(cpu_cycles)"] {
             let query = format!("{f}({inner}[1m:5s])");
