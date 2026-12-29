@@ -1978,10 +1978,12 @@ fn two_restarts_far_apart_each_split_what_they_feed() {
 
 /// Neither a gap inside one producer epoch nor the end of a partial copy
 /// of a source is where its rows stop: with host a's rows missing for 12 s
-/// at 10:05 inside its one epoch, and with each source beside a copy of
-/// its rows from 10:03 to 10:07, `rate`, `increase` and `irate` of
-/// `cpu_cycles{host="a"}[1m:5s]` and of `sum(cpu_cycles)[1m:5s]` give the
-/// points they give over a alone, or over the sources without the copies.
+/// at 10:05 inside its one epoch, `rate`, `increase` and `irate` of
+/// `cpu_cycles{host="a"}[1m:5s]` give the points they give over a alone;
+/// with each source beside a copy of its rows from 10:03 to 10:07 (listed
+/// after the whole, or before it), those of `cpu_cycles{host="b"}`,
+/// `sum(cpu_cycles)` and `max(cpu_cycles)` give the points they give over
+/// the sources without the copies.
 #[test]
 fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -2009,23 +2011,30 @@ fn a_gap_inside_an_epoch_and_a_copys_end_are_no_stop() {
         &plain,
         &[host_spec("a", 0.0, whole, &[r], (None, None)), b()],
     );
-    let copied = dir.path().join("copied.dendro");
-    combine(
-        &copied,
-        &[(&plain, None), (&plain, Some((at(10, 3, 0), at(10, 7, 0))))],
-    );
-    let (plain, copied) = (open(&plain), open(&copied));
-    for f in ["rate", "increase", "irate"] {
-        for inner in ["cpu_cycles{host=\"b\"}", "sum(cpu_cycles)"] {
-            let query = format!("{f}({inner}[1m:5s])");
-            for path in [Path_::Batched, Path_::PerSeries] {
-                let want = by_labels(&plain, &query, window, path);
-                assert!(!want.is_empty(), "{query}");
-                assert_eq!(
-                    by_labels(&copied, &query, window, path),
-                    want,
-                    "{query} ({path:?})"
-                );
+    // The partial copy after the whole, and before it.
+    let part = Some((at(10, 3, 0), at(10, 7, 0)));
+    let after = dir.path().join("after.dendro");
+    combine(&after, &[(&plain, None), (&plain, part)]);
+    let before = dir.path().join("before.dendro");
+    combine(&before, &[(&plain, part), (&plain, None)]);
+    let plain = open(&plain);
+    for copied in [open(&after), open(&before)] {
+        for f in ["rate", "increase", "irate"] {
+            for inner in [
+                "cpu_cycles{host=\"b\"}",
+                "sum(cpu_cycles)",
+                "max(cpu_cycles)",
+            ] {
+                let query = format!("{f}({inner}[1m:5s])");
+                for path in [Path_::Batched, Path_::PerSeries] {
+                    let want = by_labels(&plain, &query, window, path);
+                    assert!(!want.is_empty(), "{query}");
+                    assert_eq!(
+                        by_labels(&copied, &query, window, path),
+                        want,
+                        "{query} ({path:?})"
+                    );
+                }
             }
         }
     }
