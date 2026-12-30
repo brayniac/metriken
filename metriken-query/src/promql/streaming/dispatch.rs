@@ -188,7 +188,7 @@ fn make_ctx<'a>(
             true => (crate::time::nanos(end), crate::time::nanos(end)),
             false => (raw_start_ns, crate::time::nanos(end)),
         },
-        hold_from: None,
+        hold_intervals: None,
     }
 }
 
@@ -582,11 +582,13 @@ struct Ctx<'a> {
     /// ([`build_counter_values`]): inside a subquery, for a function of the
     /// subquery to take as samples. Elsewhere it is refused.
     counter_values: CounterValues,
-    /// The source whose counter intervals set how long a bare counter's row
-    /// is held ([`build_counter_values`]): the main evaluation's source,
-    /// which reads a bare counter as one whatever the process groups, when
-    /// [`epoch_starts`] reads one part of it alone. `None`: `source`.
-    hold_from: Option<&'a dyn DataSource>,
+    /// The counter intervals, by name, that set how long a bare counter's
+    /// row is held ([`build_counter_values`]): the main evaluation's
+    /// source's, which reads a bare counter as one whatever the process
+    /// groups, when [`epoch_starts`] reads one part of it alone; read once
+    /// there, as the whole source's interval can cost a plan of its own.
+    /// `None`: `source`'s.
+    hold_intervals: Option<std::sync::Arc<[(String, f64)]>>,
 }
 
 /// How a bare selector of a counter is read ([`Ctx::counter_values`]).
@@ -627,7 +629,7 @@ impl<'a> Ctx<'a> {
             instant: self.instant,
             counter_values: self.counter_values,
             query_bounds_ns: self.query_bounds_ns,
-            hold_from: self.hold_from,
+            hold_intervals: self.hold_intervals.clone(),
         }
     }
 
@@ -2837,7 +2839,7 @@ impl InnerOver<'_> {
             instant: false,
             counter_values,
             query_bounds_ns: ctx.query_bounds_ns,
-            hold_from: ctx.hold_from,
+            hold_intervals: ctx.hold_intervals.clone(),
         };
         let built = build(&inner, self.expr)?;
         let points = match built {
@@ -3115,7 +3117,7 @@ fn one_process_shape(expr: &Expr) -> bool {
 /// within 1024 units in the last place ([`same_value`]), so a sum added in
 /// another order is no change. The parts read alone hold a bare counter's
 /// rows as long as the query does, the whole source's longest interval
-/// ([`Ctx::hold_from`]). A start splits each series it feeds there. A stop
+/// ([`Ctx::hold_intervals`]). A start splits each series it feeds there. A stop
 /// splits a series it feeds at the series' first inner point at or after
 /// the edge's where the two evaluations agree, the first that no longer
 /// reads the stopped epoch, and none that they do not agree on anywhere up
@@ -3537,7 +3539,12 @@ fn epoch_starts(
     // A part read alone holds a bare counter's rows as the main evaluation
     // does, which reads it from every source as one.
     let held_as = Ctx {
-        hold_from: Some(ctx.hold_from.unwrap_or(ctx.source)),
+        hold_intervals: Some(ctx.hold_intervals.clone().unwrap_or_else(|| {
+            names
+                .iter()
+                .map(|name| (name.clone(), ctx.source.counter_interval(name)))
+                .collect()
+        })),
         ..ctx.clone()
     };
     let points = |groups: &SourceGroups, span: (u64, u64)| -> Option<Points> {
@@ -5415,9 +5422,10 @@ where
     }
     let unheld = ctx.counter_values == CounterValues::Unheld;
     let interval_s = ctx
-        .hold_from
-        .unwrap_or(ctx.source)
-        .counter_interval(metric_name)
+        .hold_intervals
+        .as_deref()
+        .and_then(|held| held.iter().find(|(name, _)| name == metric_name))
+        .map_or_else(|| ctx.source.counter_interval(metric_name), |(_, i)| *i)
         .max(0.0);
     let staleness_ns = ctx.step_ns.max((interval_s * 1e9) as u64);
     let mut counters = ctx
