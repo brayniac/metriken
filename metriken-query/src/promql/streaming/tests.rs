@@ -1255,11 +1255,10 @@ mod group_series_of_two_tables {
     use metriken_storage::union::{UnionChild, UnionSource};
 
     use crate::labels::Labels;
-    use crate::memory::Memory;
     use crate::promql::streaming::conflicts::{Recorded, SourceName};
+    use crate::promql::streaming::dispatch::BATCH_RATES;
     use crate::promql::streaming::per_source::{GroupSource, Member, Part, SourceGroups};
     use crate::promql::{QueryEngine, QueryResult};
-    use crate::types::Counter;
     use crate::{DataSource, QueryOptions};
 
     const S: u64 = 1_000_000_000;
@@ -1272,26 +1271,59 @@ mod group_series_of_two_tables {
         base + 100 * t + 5 * (t % 7) + 20 * ((t / 10) % 3)
     }
 
-    /// One table of the series `c{k=<k>}` for each `(k, base)` of `series`.
+    /// One parquet segment of the series `c{k=<k>}` for each `(k, base)` of
+    /// `series`, each a column of its own. A segment has a batched scan
+    /// (`counter_scan`), which the group's batched path reads.
     fn table((from, to, step): Span, series: &[(&str, u64)]) -> Arc<dyn DataSource> {
-        let mut memory = Memory::new(step * 1000);
+        use std::collections::HashMap;
+
+        use arrow::array::{ArrayRef, UInt64Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use metriken_storage::parquet::CompositionSource;
+        use metriken_storage::BufferPool;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::properties::WriterProperties;
+
         let ts: Vec<u64> = (from..=to).step_by(step as usize).collect();
+        let mut fields = vec![Field::new("timestamp", DataType::UInt64, false)];
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(
+            ts.iter().map(|t| t * S).collect::<Vec<_>>(),
+        ))];
         for &(k, base) in series {
-            memory.add_counter(
-                "c",
-                Counter {
-                    labels: Labels::from(&[("k", k)][..]),
-                    timestamps: ts.iter().map(|t| t * S).collect(),
-                    values: ts
-                        .iter()
-                        .map(|&t| value(base, t))
-                        .collect::<Vec<_>>()
-                        .into(),
-                    windows: None,
-                },
+            fields.push(
+                Field::new(format!("c/{k}"), DataType::UInt64, true).with_metadata(HashMap::from(
+                    [
+                        ("metric".to_string(), "c".to_string()),
+                        ("metric_type".to_string(), "counter".to_string()),
+                        ("k".to_string(), k.to_string()),
+                    ],
+                )),
             );
+            columns.push(Arc::new(UInt64Array::from(
+                ts.iter().map(|&t| value(base, t)).collect::<Vec<_>>(),
+            )));
         }
-        Arc::new(LabeledSource::new(Arc::new(memory), Labels::default()).with_interval(step as f64))
+        let schema = Arc::new(Schema::new(fields));
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue {
+                key: "sampling_interval_ms".into(),
+                value: Some((step * 1000).to_string()),
+            }]))
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+        writer
+            .write(&RecordBatch::try_new(schema, columns).unwrap())
+            .unwrap();
+        writer.close().unwrap();
+        let reader = crate::SegmentedParquetReader::open_bytes_with_pool(
+            vec![buf],
+            BufferPool::new(16 << 20),
+        )
+        .unwrap();
+        CompositionSource::from(&reader).into_source()
     }
 
     const SERIES: [(&str, u64); 2] = [("a", 1_000_000), ("b", 9_000_000)];
@@ -1373,7 +1405,7 @@ mod group_series_of_two_tables {
             .collect()
     }
 
-    /// Ranges that end on a row, between rows, and at one point.
+    /// Ranges of several points and of one, ending between rows.
     const RANGES: [(f64, f64, f64); 5] = [
         (1290.0, 1299.0, 1.0),
         (1250.5, 1335.5, 2.5),
@@ -1396,6 +1428,11 @@ mod group_series_of_two_tables {
                         per_series_rates,
                         ..Default::default()
                     };
+                    let what = |at: &str| {
+                        format!("{case}: {query} {at}, per_series_rates={per_series_rates}")
+                    };
+                    let batched = || BATCH_RATES.with(|n| n.get());
+                    let before = batched();
                     for (from, to, step) in RANGES {
                         let want = points(
                             together
@@ -1407,12 +1444,16 @@ mod group_series_of_two_tables {
                                 .query_range_opts(query, from, to, step, &opts)
                                 .unwrap(),
                         );
-                        assert_eq!(
-                            got, want,
-                            "{case}: {query} from {from} to {to}, per_series_rates={per_series_rates}"
-                        );
+                        assert_eq!(got, want, "{}", what(&format!("from {from} to {to}")));
                         compared += want.values().map(Vec::len).sum::<usize>();
                     }
+                    // Both engines take the batched path, off, unless it is
+                    // an increase over several members (`scan_rates`); on,
+                    // neither does.
+                    let batches =
+                        !per_series_rates && !(query.starts_with("increase") && spans.len() > 1);
+                    let want = if batches { 2 * RANGES.len() } else { 0 };
+                    assert_eq!(batched() - before, want, "{}", what("batched"));
                 }
             }
         }
