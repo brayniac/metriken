@@ -268,6 +268,10 @@ enum Shape {
     /// others in another, both in a `RecordingsSource`: two files inside
     /// one inner child.
     Halves,
+    /// The first half of the files in one `RecordingsSource` and the
+    /// others in another, both in a `RecordingsSource`: read by the batched
+    /// scan, two files inside one inner child.
+    RecordingsHalves,
 }
 
 /// The files composed as `shape`, each unlabelled file given `host="<its
@@ -293,13 +297,15 @@ fn composed(shape: Shape, files: &[File], apart: bool) -> UnionMetricsSource {
             files: ix.map(|i| (leaf(i), labels(i))).collect(),
         })
     };
+    let recordings = |ix: std::ops::Range<usize>| -> Arc<dyn DataSource> {
+        Arc::new(RecordingsSource::new(
+            ix.map(|i| Arc::new(LabeledSource::new(leaf(i), labels(i))) as Arc<dyn DataSource>)
+                .collect(),
+        ))
+    };
     let source: Arc<dyn DataSource> = match shape {
         Shape::Multi => multi(0..files.len()),
-        Shape::Recordings => Arc::new(RecordingsSource::new(
-            (0..files.len())
-                .map(|i| Arc::new(LabeledSource::new(leaf(i), labels(i))) as Arc<dyn DataSource>)
-                .collect(),
-        )),
+        Shape::Recordings => recordings(0..files.len()),
         Shape::Nested => Arc::new(LabeledSource::new(
             Arc::new(RecordingsSource::new(vec![
                 multi(0..1),
@@ -310,6 +316,10 @@ fn composed(shape: Shape, files: &[File], apart: bool) -> UnionMetricsSource {
         Shape::Halves => Arc::new(RecordingsSource::new(vec![
             multi(0..files.len() / 2),
             multi(files.len() / 2..files.len()),
+        ])),
+        Shape::RecordingsHalves => Arc::new(RecordingsSource::new(vec![
+            recordings(0..files.len() / 2),
+            recordings(files.len() / 2..files.len()),
         ])),
     };
     UnionMetricsSource::new(vec![UnionChild::from_source(source)])
@@ -391,7 +401,7 @@ fn cases() -> Vec<(&'static str, Vec<File>)> {
 
 /// Each case of [`cases`] with two files, twice: `A, B, A', B'`, where
 /// `A'` and `B'` count from twice `A`'s and `B`'s bases. Composed as
-/// [`Shape::Halves`], `A` and `B` share one inner child and `A'` and `B'`
+/// [`Shape::Halves`] or [`Shape::RecordingsHalves`], `A` and `B` share one inner child and `A'` and `B'`
 /// the other, so each file's source id needs both its inner child's id and
 /// its own index in it.
 fn paired_cases() -> Vec<(&'static str, Vec<File>)> {
@@ -486,5 +496,12 @@ fn two_files_inside_one_inner_child_keep_their_next_rows_apart() {
     let compared = compare(Shape::Halves, paired_cases());
     // Not vacuous: times with points, of 6 cases, 2 orders, 3 functions
     // and 62 instants and 3 ranges each.
+    assert!(compared > 6_000, "{compared}");
+}
+
+#[test]
+fn two_recordings_inside_one_inner_recordings_source_keep_their_next_rows_apart() {
+    let compared = compare(Shape::RecordingsHalves, paired_cases());
+    // Not vacuous: as `two_files_inside_one_inner_child_...`.
     assert!(compared > 6_000, "{compared}");
 }

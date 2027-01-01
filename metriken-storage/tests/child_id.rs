@@ -4,12 +4,12 @@ use std::collections::HashSet;
 
 use metriken_storage::types::child_id;
 
-/// A composition of three children holding one, four and two leaves, each
+/// A composition of three children holding four, one and two leaves, each
 /// leaf of its own (id 0): every leaf gets its own id, where its inner
 /// child's id or its index in that child alone would repeat one.
 #[test]
 fn each_leaf_of_an_uneven_two_level_tree_has_its_own_id() {
-    let sizes = [1, 4, 2];
+    let sizes = [4, 1, 2];
     let mut ids = HashSet::new();
     let mut leaves = 0;
     for (i, &n) in sizes.iter().enumerate() {
